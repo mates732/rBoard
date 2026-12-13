@@ -213,7 +213,7 @@ Nebylo by to ověřené tvrzení, ale domněnka.
 ### Co musí provést operátor na skutečném serveru
 
 ```bash
-git clone <repo> /opt/rboard && cd /opt/rboard && mkdir -p backups
+git clone https://github.com/mates732/rBoard.git /opt/rboard && cd /opt/rboard && mkdir -p backups
 ./scripts/gen-env.sh board.vasedomena.cz majitel@vasedomena.cz
 # doplnit VAPI_API_KEY, případně RBOARD_ADMIN_EMAIL
 ./scripts/preflight.sh          # musí skončit "0 blokátorů"

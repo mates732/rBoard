@@ -69,7 +69,9 @@ Doporučená cesta jsou tři skripty, které dělají přesně to, co je níže 
 Každý krok se dá spustit i ručně – skripty nic nečiní nedostupným.
 
 ```bash
-git clone <repo> /opt/rboard
+# Veřejné repo – klonování i aktualizace fungují bez klíče.
+# Tajemství (`.env`) v repu nejsou, doplní se až na serveru.
+git clone https://github.com/mates732/rBoard.git /opt/rboard
 cd /opt/rboard
 mkdir -p backups
 
