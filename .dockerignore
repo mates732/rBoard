@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+backups
+tmp
+test-results
+*.log
+.freecode*
+docs
+deploy
+tests

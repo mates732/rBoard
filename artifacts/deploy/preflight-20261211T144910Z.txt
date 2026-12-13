@@ -1,0 +1,51 @@
+rBoard preflight – 2026-12-11 14:49 UTC
+adresář: /home/ubuntu/project
+
+-- 1. Systém
+      OS: Debian GNU/Linux 12 (bookworm) (x86_64)
+      kernel: 6.18.66-cloudflare-microvm-2026.12.2
+PASS  paměť: 3278 MB
+WARN  volné místo: 7 GB – zálohy a logy mohou místo rychle spotřebovat
+WARN  čas není synchronizovaný – podpisy webhooků mají toleranci 5 min
+
+-- 2. Docker
+PASS  docker daemon běží: 20.10.24+dfsg1
+PASS  docker compose v2: 2.29.7
+
+-- 3. Projekt a existující data
+PASS  docker-compose.yml nalezen
+PASS  .env existuje
+PASS  .env má práva 600
+WARN  detekováno 5 běžících kontejnerů projektu – jde o aktualizaci, ne první nasazení
+      deploy.sh v takovém případě nejdřív udělá zálohu
+      existující volumes: 4 (data zůstanou zachována)
+PASS  adresář backups je zapisovatelný
+WARN  zálohy leží na stejném filesystému jako aplikace – kopírujte je mimo server
+
+-- 4. Konfigurace (.env)
+PASS  POSTGRES_MASTER_PASSWORD je nastavený (32 znaků)
+PASS  RBOARD_DB_PASSWORD je nastavený (32 znaků)
+PASS  RBOARD_DB_APP_PASSWORD je nastavený (32 znaků)
+PASS  REDIS_PASSWORD je nastavený (32 znaků)
+PASS  RBOARD_ADMIN_EMAIL je nastavený (22 znaků)
+PASS  NODE_ENV=production
+PASS  RBOARD_SEED_DEMO=false
+PASS  RBOARD_COOKIE_SECURE=true
+FAIL  RBOARD_DOMAIN není veřejná doména (je 'localhost') – Let's Encrypt certifikát nevznikne
+PASS  RBOARD_PUBLIC_URL odpovídá doméně
+PASS  Vapi webhook je zabezpečený (HMAC nebo token)
+      RBOARD_ACME_EMAIL není nastavený (certifikát to neblokuje)
+
+-- 5. Porty
+PASS  port 80 drží náš proxy kontejner
+PASS  port 443 drží náš proxy kontejner
+
+-- 6. DNS a veřejná adresa
+WARN  kontrola DNS přeskočena – není veřejná doména
+
+-- 7. Firewall
+WARN  nenašel jsem aktivní ufw ani firewalld – ověřte firewall ručně (nft/iptables/cloud SG)
+
+======================================================================
+VÝSLEDEK: 1 blokátorů, 6 varování – nasazení NEspouštět.
+Report: /home/ubuntu/project/artifacts/deploy/preflight-20261211T144910Z.txt

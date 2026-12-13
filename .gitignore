@@ -1,0 +1,40 @@
+# Závislosti a build
+node_modules
+dist
+dist-ssr
+*.local
+
+# Prostředí a tajemství – nikdy necommitovat
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Zálohy a provozní data
+backups/*
+!backups/.gitkeep
+pgdata
+*.dump
+
+# Testy a logy
+test-results
+playwright-report
+coverage
+logs
+*.log
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.sw?
+
+# Workspace metadata a náhledy (nejsou součást projektu)
+.freecode
+.freecode-source-ready
+
+# Screenshoty z QA – velké, generují se znovu; skripty a reporty zůstávají
+artifacts/qa/**/*.png
+artifacts/qa/phase-*/

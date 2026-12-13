@@ -1,0 +1,252 @@
+{
+  "base": "https://localhost",
+  "run_at": "2026-12-11T14:51:59.750203+00:00",
+  "results": [
+    {
+      "area": "DNS",
+      "name": "doména je localhost – DNS se netestuje",
+      "status": "SKIP",
+      "detail": ""
+    },
+    {
+      "area": "TLS",
+      "name": "localhost – certifikát se netestuje",
+      "status": "SKIP",
+      "detail": ""
+    },
+    {
+      "area": "HTTPS",
+      "name": "localhost – přesměrování se netestuje",
+      "status": "SKIP",
+      "detail": ""
+    },
+    {
+      "area": "Hlavičky",
+      "name": "HSTS",
+      "status": "PASS",
+      "detail": "max-age=15552000; includeSubDomains"
+    },
+    {
+      "area": "Hlavičky",
+      "name": "CSP",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Hlavičky",
+      "name": "X-Frame-Options DENY",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Hlavičky",
+      "name": "X-Content-Type-Options",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Hlavičky",
+      "name": "Server hlavička není prozrazena",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Hlavičky",
+      "name": "SPA se načte",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Health",
+      "name": "/healthz 200",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Health",
+      "name": "databáze je up",
+      "status": "PASS",
+      "detail": "up"
+    },
+    {
+      "area": "Health",
+      "name": "verze je vyplněná",
+      "status": "PASS",
+      "detail": "validation-2026-12-11"
+    },
+    {
+      "area": "Health",
+      "name": "fronta je dostupná",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Health",
+      "name": "/readyz 200",
+      "status": "PASS",
+      "detail": "200 {\"status\": \"ready\", \"queue\": {\"pending\": 0, \"oldest\": null, \"state\": \"idle\"}}"
+    },
+    {
+      "area": "Admin",
+      "name": "přihlášení",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Admin",
+      "name": "cookie HttpOnly",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Admin",
+      "name": "cookie Secure",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Admin",
+      "name": "cookie SameSite=Lax",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Admin",
+      "name": "přehled",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Admin",
+      "name": "seznam klientů",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Produkce",
+      "name": "demo účty jsou vypnuté",
+      "status": "PASS",
+      "detail": "{\"accounts\": []}"
+    },
+    {
+      "area": "Klient",
+      "name": "založení přes API",
+      "status": "PASS",
+      "detail": "201 31d0959d-191e-4bed-bfde-1abc8fa145c9"
+    },
+    {
+      "area": "Klient",
+      "name": "přihlášení",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Klient",
+      "name": "portál",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Klient",
+      "name": "portál nevrací náklady",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Izolace",
+      "name": "klient na admin API → 403",
+      "status": "PASS",
+      "detail": "403"
+    },
+    {
+      "area": "Izolace",
+      "name": "anonym na admin API → 401",
+      "status": "PASS",
+      "detail": "401"
+    },
+    {
+      "area": "Izolace",
+      "name": "cizí Origin → 403",
+      "status": "PASS",
+      "detail": "403"
+    },
+    {
+      "area": "Rozpočet",
+      "name": "souběh nikdy nepřekročí rozpočet",
+      "status": "FAIL",
+      "detail": "201×0, 402×0"
+    },
+    {
+      "area": "Rozpočet",
+      "name": "spotřeba ≤ 30 Kč",
+      "status": "PASS",
+      "detail": "0 Kč"
+    },
+    {
+      "area": "Úklid",
+      "name": "smazání rozpočtového klienta",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Trvalost",
+      "name": "API je po restartu healthy",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Trvalost",
+      "name": "data zůstala",
+      "status": "PASS",
+      "detail": "1 → 1"
+    },
+    {
+      "area": "Trvalost",
+      "name": "login funguje po restartu",
+      "status": "PASS",
+      "detail": "200"
+    },
+    {
+      "area": "Worker",
+      "name": "kontejner běží",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Worker",
+      "name": "healthcheck healthy",
+      "status": "PASS",
+      "detail": "healthy"
+    },
+    {
+      "area": "Worker",
+      "name": "heartbeat je čerstvý (< 60 s)",
+      "status": "PASS",
+      "detail": "2 s"
+    },
+    {
+      "area": "Záloha",
+      "name": "backup skript doběhl",
+      "status": "PASS",
+      "detail": "/backups/rboard-20261211T140636Z.dump"
+    },
+    {
+      "area": "Záloha",
+      "name": "checksum sedí",
+      "status": "PASS",
+      "detail": "rboard-20261211T145158Z.dump (206 kB)"
+    },
+    {
+      "area": "Záloha",
+      "name": "záloha není prázdná",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "area": "Úklid",
+      "name": "smazání testovacího klienta",
+      "status": "PASS",
+      "detail": "200"
+    }
+  ]
+}

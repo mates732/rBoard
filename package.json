@@ -1,0 +1,56 @@
+{
+  "name": "rboard",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run scripts/dev.ts",
+    "dev:web": "vp dev --port 3000 --host 0.0.0.0",
+    "dev:api": "bun --watch server/index.ts",
+    "db:setup": "./scripts/db.sh",
+    "db:seed": "bun run server/seed.ts",
+    "seed:demo": "bun run server/seed.ts --force",
+    "typecheck": "tsc -b",
+    "build": "tsc -b && vp build",
+    "start": "NODE_ENV=production bun server/index.ts",
+    "test": "bash scripts/test-db.sh && bun test --preload ./tests/setup.ts --reporter=junit --reporter-outfile=test-results/junit.xml",
+    "lint": "vp lint",
+    "test:fast": "bun test --preload ./tests/setup.ts",
+    "test:types": "tsc --noEmit -p tsconfig.test.json"
+  },
+  "dependencies": {
+    "@fontsource-variable/instrument-sans": "^5.3.1",
+    "@fontsource-variable/inter": "^5.3.1",
+    "@tanstack/react-query": "^5.108.6",
+    "cookie-parser": "^1.4.7",
+    "express": "^5.3.0",
+    "lucide-react": "^1.88.0",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.10",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "~7.0.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.6.0",
+    "vite-plus": "1.6.0"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.6.0"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "bun",
+      "version": "1.4.5",
+      "onFail": "download"
+    }
+  }
+}

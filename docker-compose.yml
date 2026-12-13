@@ -1,0 +1,212 @@
+# ============================================================================
+# rBoard – produkční stack pro vlastní Linux server (Dell)
+# Spuštění: cp .env.example .env && docker compose up -d --build
+# Databáze a Redis nejsou vystavené ven – jen do interní sítě.
+# ============================================================================
+
+name: rboard
+
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${RBOARD_DB:-rboard}
+      # Master účet je superuser jen pro inicializaci. Aplikace ho nikdy nepoužívá:
+      # přihlašuje se jako rboard_auth (vlastník, bez superuseru) a rboard_app (RLS).
+      POSTGRES_USER: ${POSTGRES_MASTER_USER:-rboard_master}
+      POSTGRES_PASSWORD: ${POSTGRES_MASTER_PASSWORD:?POSTGRES_MASTER_PASSWORD musí být v .env}
+      RBOARD_DB_PASSWORD: ${RBOARD_DB_PASSWORD:?RBOARD_DB_PASSWORD musí být v .env}
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+      RBOARD_DB_APP_PASSWORD: ${RBOARD_DB_APP_PASSWORD:?RBOARD_DB_APP_PASSWORD musí být v .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_MASTER_USER:-rboard_master} -d ${RBOARD_DB:-rboard}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    # Bez ports: – databáze není dostupná z internetu ani z hostitele.
+    command:
+      - postgres
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=768MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=500
+      - -c
+      - log_connections=off
+    # PostgreSQL potřebuje na čisté zastavení víc než výchozích 10 s. Bez toho
+    # Docker po 10 s pošle SIGKILL a při restartu se déle zotavuje.
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD musí být v .env}"]
+    volumes:
+      - redis-data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rboard:latest
+    restart: unless-stopped
+    # Proces nesmí získat nová privilegia (setuid binárky v image).
+    security_opt:
+      - no-new-privileges:true
+    env_file: .env
+    environment:
+      RBOARD_SERVICE: rboard-api
+      RBOARD_RUN_MIGRATIONS: "true"
+      # Verze se objeví v /healthz a v administraci – hodí se při ověřování,
+      # že po aktualizaci běží opravdu nový obraz.
+      RBOARD_VERSION: ${RBOARD_VERSION:-dev}
+      RBOARD_WORKER_ENABLED: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+      - edge
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  worker:
+    image: rboard:latest
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    env_file: .env
+    environment:
+      RBOARD_SERVICE: rboard-worker
+      RBOARD_RUN_MIGRATIONS: "false"
+      RBOARD_WORKER_ENABLED: "true"
+    command: ["bun", "run", "server/worker.ts"]
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    # Worker dědí HTTP healthcheck z image, proto ho musí přepsat.
+    # Kontrolujeme heartbeat soubor, který worker zapisuje každou smyčku.
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/rboard-worker-heartbeat && test $$(( $$(date +%s) - $$(stat -c %Y /tmp/rboard-worker-heartbeat) )) -lt 60"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      RBOARD_DOMAIN: ${RBOARD_DOMAIN:-localhost}
+      RBOARD_ACME_EMAIL: ${RBOARD_ACME_EMAIL:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - edge
+    # Caddy nemá vlastní healthcheck; interní :8080 v Caddyfile odpovídá 200.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  # Zálohy – spouští se cronem na hostiteli: docker compose run --rm backup
+  # nebo přes systemd timer (viz deploy/rboard-backup.timer).
+  backup:
+    image: postgres:15-alpine
+    profiles: ["ops"]
+    env_file: .env
+    environment:
+      PGHOST: db
+      # Záměrně rboard_auth (vlastník schématu), ne superuser: pg_dump i pg_restore
+      # pak zachovají správného vlastníka tabulek. Se superuserem by po obnově
+      # tabulky patřily jemu a aplikační role by ztratila přístup.
+      PGUSER: ${RBOARD_DB_AUTH_USER:-rboard_auth}
+      PGPASSWORD: ${RBOARD_DB_PASSWORD:?RBOARD_DB_PASSWORD musí být v .env}
+      PGDATABASE: ${RBOARD_DB:-rboard}
+      BACKUP_DIR: /backups
+      BACKUP_RETENTION_DAYS: "14"
+    volumes:
+      - ./backups:/backups
+      - ./scripts:/scripts:ro
+    # Výchozí příkaz je záloha; obnovu spustíte přepsáním entrypointu:
+    # docker compose run --rm --entrypoint bash backup /scripts/restore.sh /backups/<soubor>.dump
+    command: ["bash", "/scripts/backup.sh"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+
+volumes:
+  db-data:
+  redis-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  # Interní síť bez přístupu zvenčí – DB, Redis, worker.
+  internal:
+    internal: true
+  # Síť pro příchozí provoz z internetu – jen proxy a API.
+  edge:

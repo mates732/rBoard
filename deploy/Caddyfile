@@ -1,0 +1,47 @@
+# ============================================================================
+# rBoard reverse proxy
+# – automatické HTTPS certifikáty (Let's Encrypt) pro RBOARD_DOMAIN
+# – bezpečnostní hlavičky, limit velikosti requestu, komprese
+# – /api/* a SPA servíruje kontejner api
+# ============================================================================
+
+# Pro test bez veřejné domény: RBOARD_DOMAIN=localhost
+# (Caddy si vystaví lokální certifikát; produkce používá Let's Encrypt automaticky)
+{$RBOARD_DOMAIN:localhost} {
+	encode zstd gzip
+
+	# Bezpečnostní hlavičky (API přidává vlastní; tyto platí pro celý web).
+	header {
+		Strict-Transport-Security "max-age=15552000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Webhook endpointy mají vlastní podpisovou kontrolu (Fáze 4).
+	# Zde jen omezíme velikost těla.
+	request_body {
+		max_size 1MB
+	}
+
+	reverse_proxy api:3000 {
+		# Forwardované hlavičky pro správnou klientskou IP a protokol.
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		health_uri /healthz
+		health_interval 30s
+		health_timeout 5s
+	}
+
+	log {
+		output stdout
+		format json
+		level INFO
+	}
+}
+
+# Interní healthcheck pro monitoring z hostitele (jen localhost).
+:8080 {
+	respond /healthz 200
+}

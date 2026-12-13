@@ -1,0 +1,11 @@
+[Unit]
+Description=rBoard – záloha databáze
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/rboard
+ExecStart=/usr/bin/docker compose run --rm backup
+Nice=10
+IOSchedulingClass=idle
