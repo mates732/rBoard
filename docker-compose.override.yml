@@ -1,0 +1,23 @@
+# ============================================================================
+# rBoard – Dell override v1 (Tailscale-only přístup)
+#
+# Bez tohoto souboru by proxy publikovala 80/443 na všech rozhraních.
+# Zde se bind omezuje na localhost a Tailscale IP 100.84.229.18 hosta.
+# Pozn.: 100.84.229.18:443 drží tailscaled (Funnel), proto tailnet bind
+# používá port 8443:443. Přístup: https://rflow-server.tail315a8d.ts.net:8443
+# Soubor je nasazovací konfigurace tohoto serveru, ne součást
+# zdrojového snapshotu ověřeného kódu aplikace.
+# ============================================================================
+
+services:
+  proxy:
+    ports: !override
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+      - "127.0.0.1:443:443/udp"
+      - "100.84.229.18:8443:443"
+      - "127.0.0.1:8081:8081"
+    volumes: !override
+      - ./deploy/Caddyfile.dell:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config

@@ -190,7 +190,7 @@ describe("obnova po restartu procesu", () => {
     await recordBillableUsage(adminCtx, event(clientId, { quantity: 1, unitPriceCzk: 10 }));
 
     // Bez klíče se nic nedoručí, ale stav zůstane čekající (ne „hotovo“).
-    const first = await syncAssistant(assistantId);
+    const first = await syncAssistant(assistantId!);
     expect(first.status).toBe("not_configured");
 
     const state = await authPool.query<{ desired_status: string; applied_status: string }>(
@@ -228,7 +228,7 @@ describe("selhání doručení do Vapi se skutečně opakuje", () => {
       const before = await authPool.query<{ count: string }>(
         `SELECT count(*) AS count FROM jobs WHERE payload->>'reason' LIKE 'retry:%'`,
       );
-      const result = await syncAssistant(assistantId);
+      const result = await syncAssistant(assistantId!);
       expect(result.status).toBe("failed");
 
       const after = await authPool.query<{ count: string }>(

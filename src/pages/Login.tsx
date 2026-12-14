@@ -35,7 +35,7 @@ export default function Login({ onLogin }: { onLogin: (user: Me) => void }) {
     }
   }
 
-  function useAccount(account: DemoAccount) {
+  function fillAccount(account: DemoAccount) {
     setEmail(account.email);
     // Heslo se needituje z API. Demo účty existují jen ve vývoji, kde tato
     // zkratka šetří čas; v produkci je seznam prázdný a heslo se nevyplňuje.
@@ -100,7 +100,7 @@ export default function Login({ onLogin }: { onLogin: (user: Me) => void }) {
                   {account.role === "admin" ? "Superadmin" : account.company_name}
                   <span style={{ color: "var(--muted)" }}> · {account.email}</span>
                 </span>
-                <button type="button" onClick={() => useAccount(account)}>
+                <button type="button" onClick={() => fillAccount(account)}>
                   Vyplnit
                 </button>
               </div>

@@ -1,0 +1,91 @@
+# ============================================================================
+# rBoard – Caddy pro Dell server v omezeném (Tailscale-only) režimu, v1
+#
+# Veřejná doména zatím není určená ani autorizovaná. Proxy proto poslouchá
+# jen na localhostu a na Tailscale IP hosta (bind řeší
+# docker-compose.override.yml) a HTTPS certifikáty vystavuje lokální Caddy
+# CA (`tls internal`). Přístup je chráněný tunelováním přes Tailscale
+# (WireGuard); prohlížeč při první návštěvě ukáže varování na interní CA.
+#
+# Až bude k dispozici veřejná doména, použije se původní deploy/Caddyfile
+# s Let's Encrypt a override se odstraní.
+# ============================================================================
+
+(rboard_site) {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=15552000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Webhook endpointy mají vlastní podpisovou kontrolu.
+	# Zde jen omezíme velikost těla.
+	request_body {
+		max_size 1MB
+	}
+
+	reverse_proxy api:3000 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		health_uri /healthz
+		health_interval 30s
+		health_timeout 5s
+	}
+
+	log {
+		output stdout
+		format json
+		level INFO
+	}
+}
+
+{$RBOARD_DOMAIN:localhost} {
+	tls internal
+	import rboard_site
+}
+
+# Přístup z hostitele přes loopback (HTTPS na 127.0.0.1:443).
+localhost {
+	tls internal
+	import rboard_site
+}
+
+# Přímý přístup Tailscale IP adresou hosta (healthchecky, jednoduchý URL).
+100.84.229.18 {
+	tls internal
+	import rboard_site
+}
+
+# Interní healthcheck pro monitoring z hostitele (jen localhost).
+:8080 {
+	respond /healthz 200
+}
+
+# Loopback plain HTTP pro lokální veřejnou bránu (Tailscale Funnel na
+# portu 10000 sem předává provoz z Vercel rewrite proxy). Publikováno
+# jen na 127.0.0.1:8081 (docker-compose.override.yml) – z hostitele
+# sem jiná cesta než přes funnel nevede a funnel terminuje TLS.
+:8081 {
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	request_body {
+		max_size 1MB
+	}
+
+	reverse_proxy api:3000 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto https
+		health_uri /healthz
+		health_interval 30s
+		health_timeout 5s
+	}
+}

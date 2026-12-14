@@ -13,7 +13,7 @@
     "typecheck": "tsc -b",
     "build": "tsc -b && vp build",
     "start": "NODE_ENV=production bun server/index.ts",
-    "test": "bash scripts/test-db.sh && bun test --preload ./tests/setup.ts --reporter=junit --reporter-outfile=test-results/junit.xml",
+    "test": "bash scripts/test-db.sh && mkdir -p test-results && bun test --preload ./tests/setup.ts --reporter=junit --reporter-outfile=test-results/junit.xml",
     "lint": "vp lint",
     "test:fast": "bun test --preload ./tests/setup.ts",
     "test:types": "tsc --noEmit -p tsconfig.test.json"

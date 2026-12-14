@@ -1,0 +1,12 @@
+.env
+.env.test-client
+.env.local
+.vercel
+node_modules
+dist
+backups
+artifacts
+test-results
+.git
+tmp
+*.log

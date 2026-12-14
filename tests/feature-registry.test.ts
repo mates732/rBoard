@@ -42,6 +42,7 @@ type Feature = {
   implemented: boolean;
   enabled: boolean;
   configured: boolean;
+  adapter_ready: boolean;
   operational: boolean;
   simulation: boolean;
   detail: string | null;

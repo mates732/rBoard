@@ -33,7 +33,7 @@ afterAll(async () => {
   await app.close();
 });
 
-async function makeClient(options: { budgetCzk?: number; withAssistant?: boolean } = {}) {
+async function makeClient(options: { budgetCzk?: number; calls?: number; withAssistant?: boolean } = {}) {
   const created = await createTestClient({ ...options, password: PASSWORD });
   createdClients.push(created.clientId);
   const response = await fetch(`${app.baseUrl}/api/auth/login`, {

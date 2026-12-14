@@ -38,3 +38,5 @@ logs
 # Screenshoty z QA – velké, generují se znovu; skripty a reporty zůstávají
 artifacts/qa/**/*.png
 artifacts/qa/phase-*/
+.vercel
+.env*

@@ -37,7 +37,7 @@ skriptem `artifacts/qa/channel-gate-probe.py` (7/7).
 | `VAPI_WEBHOOK_TOKEN` | Vlastní hodnota zadaná ve Vapi | ano¹ | Alternativa k HMAC (`X-Vapi-Secret` / `Authorization: Bearer`). |
 | `VAPI_WEBHOOK_TOLERANCE_MS` | volitelné | ne | Výchozí 300 000 ms (5 min). Zvyšte, pokud Vapi opakuje doručení později. |
 | `VAPI_API_BASE_URL` | volitelné | ne | Výchozí `https://api.vapi.ai`. Pro proxy/staging. |
-| `VAPI_TIMEOUT_MS` | volitelné | ne | Timeout volání Vapi, výchozí 15 000 ms. |
+| `VAPI_TIMEOUT_MS` | volitelné | ne | Timeout volání Vapi, výchozí 8 000 ms (`server/vapi.ts`). |
 
 ¹ Nastavte **právě jedno** z `VAPI_WEBHOOK_SECRET` / `VAPI_WEBHOOK_TOKEN`.
 Když není nastavené ani jedno, webhook vrací **503** a nic nezapíše. Starší

@@ -15,16 +15,51 @@ declare module "bun:test" {
   export function afterEach(fn: Fn): void;
 
   type Matchers<T> = {
-    toBe(expected: T): void;
-    toEqual(expected: T): void;
-    toContain(expected: string): void;
+    toBe(expected: unknown): void;
+    toEqual(expected: unknown): void;
+    toContain(expected: unknown): void;
     toBeGreaterThan(expected: number): void;
     toBeGreaterThanOrEqual(expected: number): void;
+    toBeLessThan(expected: number): void;
+    toBeLessThanOrEqual(expected: number): void;
     toHaveLength(expected: number): void;
+    toHaveProperty(key: string, value?: unknown): void;
     toBeUndefined(): void;
     toBeNull(): void;
+    toBeTruthy(): void;
+    toBeFalsy(): void;
     toMatch(expected: RegExp): void;
+    toMatchObject(expected: unknown): void;
     toStartWith(expected: string): void;
+    toThrow(expected?: unknown): void;
+    toHaveBeenCalled(): void;
+    toHaveBeenCalledTimes(times: number): void;
+    not: Matchers<T>;
+    rejects: Matchers<unknown>;
+    resolves: Matchers<Awaited<T>>;
   };
   export function expect<T>(actual: T): Matchers<T>;
+  export function spyOn(
+    target: object,
+    method: string,
+  ): { mockRestore(): void; mockClear(): void; mockReset(): void };
 }
+
+/** Minimální globální `Bun` pro typy v testech (spawnSync/file/serve). */
+declare const Bun: {
+  spawnSync(
+    command: string[],
+    options?: Record<string, unknown>,
+  ): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
+  file(path: string): { text(): Promise<string> };
+  serve(options: {
+    port?: number;
+    hostname?: string;
+    fetch(request: Request): Response | Promise<Response>;
+    [key: string]: unknown;
+  }): {
+    port: number;
+    url: URL;
+    stop(closeActive?: boolean): void | Promise<void>;
+  };
+};

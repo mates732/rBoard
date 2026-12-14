@@ -93,7 +93,7 @@ describe("Vapi outbox", () => {
 
     await recordBillableUsage(adminCtx, event(clientId, { quantity: 1, unitPriceCzk: 10 }));
 
-    const result = await syncAssistant(assistantId);
+    const result = await syncAssistant(assistantId!);
     expect(result.status).toBe("not_configured");
 
     const state = await authPool.query<{ applied_status: string; last_error: string }>(
@@ -265,7 +265,7 @@ describe("Vapi outbox", () => {
         WHERE assistant_id = $1`,
       [assistantId],
     );
-    const result = await syncAssistant(assistantId);
+    const result = await syncAssistant(assistantId!);
     expect(result.status).toBe("not_configured");
     // applied_status se nesmí změnit, dokud API nepotvrdí.
     const state = await authPool.query<{ applied_status: string }>(
