@@ -253,6 +253,13 @@ export type UsageInput = {
   agreementId?: string | null;
   providerCostCzk?: number | null;
   pricingSnapshot?: Record<string, unknown> | null;
+  /**
+   * Cena pochází z komerčního rozhodnutí nad aktivní dohodou (vč. included = 0).
+   * Rozpočtový engine ji pak nesmí přebít legacy sazbou (jinak se included
+   * minuty účtují dvakrát); rozpočtový strop a pauza při vyčerpání dál platí.
+   * Bez dohody zůstává legacy chování beze změny.
+   */
+  commercialPriced?: boolean;
 };
 
 /**
@@ -429,7 +436,8 @@ export async function recordBillableUsage(
         };
       }
       // ON → celé nad rozpočet, sazbou ze sazebníku.
-      const rate = await postBudgetRate(q, input.clientId, input.service);
+      // U dohody je cenou efektivní komerční cena (0 za included), ne legacy sazba.
+      const rate = input.commercialPriced ? input.unitPriceCzk : await postBudgetRate(q, input.clientId, input.service);
       const postAmount = fromCents(multiplyCents(input.quantity, rate));
       const inserted = await insertEvent(q, input, {
         budgetAmount: 0,
@@ -452,7 +460,15 @@ export async function recordBillableUsage(
     }
 
     // Zbývá část rozpočtu – rozdělíme podle jednotkové ceny.
-    const unitPrice = input.unitPriceCzk > 0 ? input.unitPriceCzk : await postBudgetRate(q, input.clientId, input.service);
+    // U dohody (commercialPriced) je jednotková cena vždy efektivní komerční
+    // cena – i když je 0 za included minuty. Legacy fallback by included
+    // minuty účtoval ještě jednou legacy sazbou (produkční nález fáze 4).
+    // Rozpočtový strop a pauza při vyčerpání pro dohodu dál platí (fáze 1).
+    const unitPrice = input.commercialPriced
+      ? input.unitPriceCzk
+      : input.unitPriceCzk > 0
+        ? input.unitPriceCzk
+        : await postBudgetRate(q, input.clientId, input.service);
     let withinQty: number;
     let budgetAmount: number;
     let postAmount = 0;
@@ -471,7 +487,7 @@ export async function recordBillableUsage(
       if (toCents(budgetAmount) > remainingCents) budgetAmount = fromCents(remainingCents);
       postQty = roundQuantity(input.quantity - withinQty);
       if (postQty > 0 && postEnabled) {
-        const rate = await postBudgetRate(q, input.clientId, input.service);
+        const rate = input.commercialPriced ? unitPrice : await postBudgetRate(q, input.clientId, input.service);
         postAmount = fromCents(multiplyCents(postQty, rate));
         billedUnitPrice = rate;
       }

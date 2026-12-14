@@ -485,6 +485,41 @@ describe("recurring billing – scheduler, idempotence, selhání a retry", () =
 });
 
 /* ------------------------------------------------------------------ */
+/* Regrese fáze 4: komerční cena vs. legacy rozpočet                   */
+/* ------------------------------------------------------------------ */
+
+describe("klient s legacy rozpočtem – dohoda má přednost před legacy sazbou", () => {
+  test("included hovor se neúčtuje legacy sazbou (původní produkční nález)", async () => {
+    const created = await createTestClient({ budgetCzk: 1000, postBudgetEnabled: false, password: PASSWORD });
+    clients.push(created.clientId);
+    const { rows } = await authPool.query<{ external_id: string }>(
+      `SELECT external_id FROM assistants WHERE id = $1`,
+      [created.assistantId],
+    );
+    const client = { ...created, externalId: rows[0].external_id };
+    const tariff = await createTariff({
+      commercialModel: "prepaid",
+      monthlyFee: 200,
+      lines: [voiceLine({ includedQuantity: 10, overageUnitPrice: 6 })],
+    });
+    await createAgreement(created.clientId, tariff.id);
+    await addCredit(created.clientId, 500);
+
+    await callFor(client, 8);
+    expect(await balanceOf(created.clientId)).toBe(500);
+    const usage = await usageOf(created.clientId);
+    expect(Number(usage[0].amount_czk)).toBe(0);
+    expect(await ledgerOf(created.clientId, "included_usage")).toHaveLength(1);
+    expect(await ledgerOf(created.clientId, "overage_charge")).toHaveLength(0);
+
+    await callFor(client, 6);
+    expect(await balanceOf(created.clientId)).toBe(476);
+    expect(Number((await usageOf(created.clientId))[1].amount_czk)).toBe(24);
+    expect(await ledgerOf(created.clientId, "overage_charge")).toHaveLength(1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /* Hybridní allowance                                                  */
 /* ------------------------------------------------------------------ */
 

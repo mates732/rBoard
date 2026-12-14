@@ -461,6 +461,9 @@ async function recordCallUsage(
       metadata: { source: "vapi-webhook", callExternalId },
       tariffId: pricing?.tariffId ?? null,
       agreementId: pricing?.agreementId ?? null,
+      // Aktivní dohoda → komerční rozhodnutí je autoritativní cena (i když je 0
+      // za included minuty); rozpočtový engine ji nesmí přebít legacy sazbou.
+      commercialPriced: pricing?.agreementId != null,
       providerCostCzk: pricing?.providerCostCzk ?? null,
       pricingSnapshot: pricing?.snapshot ?? null,
     });
