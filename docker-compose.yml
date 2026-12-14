@@ -124,8 +124,12 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    # Worker volá ven (Vapi API pro sync asistentů), proto potřebuje vedle
+    # interní sítě i edge – bez ní DNS/volání na api.vapi.ai selžou (EAI_AGAIN).
+    # Žádný publikovaný port worker nemá, příchozí provoz tím nevzniká.
     networks:
       - internal
+      - edge
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }

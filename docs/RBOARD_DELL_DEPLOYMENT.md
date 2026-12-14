@@ -144,3 +144,11 @@ server-dashboard služby ani její cron položka. Git: žádný commit, žádný
 - `RBOARD_TRUSTED_ORIGINS` v Dell `.env` obsahuje `https://rboard-lilac.vercel.app` (ověřeno: povolený origin → 401 při špatném hesle, cizí origin → 403).
 - Stav: produkce nasazena z CLI (zdroj = commit `c429146` lokálně). Push commitu `c429146` čeká na přidání existujícího deploy klíče `~/.ssh/github_rflow_write.pub` s právem zápisu do repozitáře `mates732/rBoard` (Settings → Deploy keys → Allow write access) vlastníkem na GitHubu; po pushi Vercel automaticky nasadí produkci z Gitu.
 - Funnel port 10000 zatím nepovolený (rewrite `/healthz` přes Vercel vrací 502) — vyžaduje `sudo tailscale funnel --bg --yes --https=10000 http://127.0.0.1:8081` od vlastníka.
+
+## Vapi napojení (2026-12-14)
+
+- `VAPI_API_KEY` je vyplněný v Dell `.env` (hodnota se nikam nevypisuje); ověřeno read-only `GET /assistant` + `GET /phone-number` (200) i z kontejnerů api a worker.
+- Nález: worker byl jen v síti `internal` bez egressu, takže volání na `api.vapi.ai` selhávala DNS (`EAI_AGAIN`). Oprava: worker má nově i síť `edge` (bez publikovaných portů). Bez toho by rozpočtový pause/resume ve workeru nikdy nefungoval.
+- Testovací klient `TEST CLIENT VAPI` (`test-client@rboard.local`, trial, rozpočet 1 000 Kč) a testovací Vapi asistent `TEST rBoard napojení` (`7f0cdaa3-866d-4739-ab8a-40d1578389e0`, gpt-4o-mini) registrovaný v rBoardu; pro test použito volné SIP číslo `85b23778-…` (po testu zase bez asistenta).
+- Ověřený cyklus oběma směry přes worker job `vapi.sync_assistant`: resume → číslo přiřadilo asistenta (rBoard `applied=active`, verified), pause → číslo asistenta odpojilo (`desired=applied=paused`, sync confirmed). Žádný z 20 produkčních asistentů v účtu nebyl testem dotčen.
+- Zbývá pro příjem hovorových událostí: vyplnit `VAPI_WEBHOOK_SECRET` a nastavit na asistentovi server URL webhooku (cesta přes veřejnou adresu až po povolení Funnel portu 10000).
