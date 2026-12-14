@@ -596,3 +596,23 @@ neexistuje – data přijdou jen tehdy, až je integrace doplní.
   pod 031 kódem není bezpečný bez obnovy ze zálohy – neslibovat.
 - Testy fáze 2: `tests/production-readiness.test.ts` (34).
   Produkce nedotčena; nasazení vyžaduje samostatnou autorizaci.
+
+## Fáze 3 – integrace do main (2026-12-14)
+
+- Lokální `main` = fast-forward na `e2a7173` (přes `eb964f0`, `beeaf62`);
+  bezpečnostní tag `pre-phase3-main-4350ade` na origin. `origin/main`
+  zůstává `4350ade` – push záměrně zadržen, protože Vercel projekt je
+  napojený na GitHub s produkční větví `main` a push by nasadil nový
+  frontend před Dell backendem (detail `docs/RBOARD_PHASE3_INTEGRATION.md`).
+- Validace na `main`: oba typechecky, build, plná sada **513/513** (PG15).
+- PG15 migrace 031–034: čistá instalace i upgrade 030→034 s daty OK;
+  legacy řádky zachovány s cenovými sloupci NULL; migrace 031 seeduje
+  jen plánovací komponentu `vapi-voice-default`. Žádné down-migrace.
+- Produkce na Dellu beze změny: migrace po 030, `.env` 600,
+  `RBOARD_RUN_MIGRATIONS=true` (nový image migrace aplikuje při startu –
+  záloha před deployem je povinná), Funnel obě mapování nedotčena
+  (`:10000`→8081, `:443`→5555).
+- Nasazení (Dell + Vercel + produkční migrace) vyžaduje samostatnou
+  deployment autorizaci podle checklistu v
+  `docs/RBOARD_PHASE3_INTEGRATION.md` §6 – doporučené pořadí:
+  Dell přes `scripts/deploy.sh` → ověření → teprve pak push `main`.
