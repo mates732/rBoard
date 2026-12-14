@@ -96,9 +96,11 @@ nepočítá ani nepřepočítává.
 
 - `shared` – included množství platí pro klienta jako celek.
 - `per_assistant` – included množství má každý asistent zvlášť.
-- `hybrid` – dnes vyhodnocovaný na sdílené (klientské) úrovni jako
-  `shared`; kombinovaný režim „sdílené + per-asistent strop“ není
-  samostatně implementován (viz Omezení).
+- `hybrid` – sdílený klientský pool **plus** individuální stropy
+  asistentů z `hybrid_assistant_caps` (fáze 2, migrace 034).
+  Efektivně platí obojí: included se čerpá ze sdílené položky a
+  množství nad strop asistenta se neúčtuje. Dohoda bez stropů se
+  chová jako `shared`.
 
 ## Ledger
 
@@ -160,17 +162,19 @@ Portál (`/api/portal/commercial`, jen klient ze session):
 
 ## Omezení (záměrná, zdokumentovaná)
 
-- **Jen post-call vynucení.** Rozhodnutí padá při end-of-call-report;
-  probíhající hovor nelze zastavit a dokončená spotřeba se účtuje
-  podle pravidel výše (tvrdý limit ořízne účtované množství, ale
-  hovor jako takový už proběhl). Pre-call autorizace u Vapi není
-  k dispozici – nemělo by se tvrdit opak.
-- `hybrid` allowance = dnes sdílená úroveň (viz výše).
+- **Post-call je základ; pre-call jen v některých konfiguracích.**
+  Rozhodnutí padá při end-of-call-report a dokončený hovor nelze
+  zpětně zastavit. Fáze 2 ověřila v oficiální Vapi dokumentaci dvě
+  reálné schopnosti (`assistant-request` autorizace a ukončení
+  běžícího hovoru přes live call control) – viz sekci Fáze 2 níže.
+  Bez dynamického přiřazení asistenta na čísle (Server URL) se
+  pre-call autorizace nikdy nespustí; nesmí se tvrdit opak.
 - Pauza/obnovení u poskytovatele je asynchronní (assistant-sync);
   lokální stav `budget_paused` je okamžitý, vzdálené potvrzení řeší
   worker a fronta úloh.
-- Subscription-charge je ruční endpoint, ne plánovaný cron úkon;
-  automatické měsíční účtování paušálu není součástí této etapy.
+- Ruční `subscription-charge` zůstává jako manuální override;
+  automatika je scheduler z fáze 2 (`RBOARD_RECURRING_BILLING.md`),
+  který ale bez platební brány účty jen předepisuje (`due`).
 - Zámek `withCommercialLock` používá **vlastní pool spojení**
   (`lockPool` v `server/db.ts`). Sdílení auth poolu (max 5) při
   souběhu zámek zasekl – čekající spojení vyčerpala pool, ze kterého
@@ -208,3 +212,41 @@ Portál (`/api/portal/commercial`, jen klient ze session):
 
 Produkční data se touto etapou nijak neměnila: žádné reálné tarify,
 zůstatky, pozastavení ani notifikace.
+
+
+## Fáze 2 (produkční připravenost, migrace 034)
+
+Navazuje větví `feature/commercial-production-readiness`. Produkce
+beze změny; detaily v `RBOARD_RECURRING_BILLING.md`,
+`RBOARD_FINANCIAL_RECONCILIATION.md` a `RBOARD_PRODUCTION_PREFLIGHT.md`.
+
+- **Automatické opakované účtování**: `billing_subscriptions` +
+  `subscription_charges` (UNIQUE na období + idempotency klíč),
+  scheduler ve stávajícím workeru (drain každou minutu + úloha
+  `billing.generate_monthly`), catch-up zmeškaných období, retry
+  s backoffem, expirace dohody, proration. Předpis bez brány je
+  `due`, nikdy `paid`; prepaid inkasuje stržením kreditu. Ruční
+  `subscription-charge` z fáze 1 zůstává.
+- **Hybridní allowance řádně**: sdílený pool klienta +
+  per-asistent stropy v `customer_agreements.hybrid_assistant_caps`
+  (PATCH `/agreements/:id/hybrid-caps`); přesah stropu se neúčtuje,
+  pozastaví se jen dotčený asistent. Dohody bez stropů a režimy
+  `shared`/`per_assistant` se nemění.
+- **Vapi call-time (ověřeno v docs.vapi.ai)**:
+  - `assistant-request`: při dynamickém přiřazení asistenta odpovídá
+    Server URL do 7,5 s `{assistantId}` (hovor pokračuje) nebo
+    `{error}` (hláška se přehraje, hovor končí). Implementováno ve
+    webhook route (`server/pricing/call-authorization.ts`): čtení
+    limitů/kreditu, žádné peněžní zápisy, audit rozhodnutí,
+    fail-closed při chybě. Aktivace = provozní nastavení čísla.
+  - Ukončení běžícího hovoru: `GET /call/:id` ověří stav a asistenta,
+    pak `POST controlUrl {"type":"end-call"}` (live call control).
+    Admin endpoint `POST /calls/:externalId/stop` se safeguaredy
+    (404 neznámý / 409 neaktivní či cizí asistent / 503 bez klíče)
+    a auditem. Není to automatický mid-call cut-off.
+  - Žádná jiná spolehlivá pre-call cesta pro pevné asistenty ani
+    odchozí API hovory v dokumentaci není – tam dál platí post-call
+    účetnictví a pauza asistenta jako blokace nových hovorů.
+- **Rekonsiliace**: admin pohled `/reconciliation` (odhad/skutečnost/
+  variance/nesrovnané) + readiness checklist
+  (`/readiness`, bez tajných hodnot).

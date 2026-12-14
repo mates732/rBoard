@@ -73,3 +73,16 @@ jsou half-up stejně jako `numeric` v PostgreSQL. Vstupy přijímají
 celé haléře CZK, v DB se peníze ukládají jako `numeric` s pevnou škálou
 a v rozpočtové logice dál platí invariant, že se počítá v haléřích
 (`server/money.ts`).
+
+
+## Fáze 2 – produkční připravenost (2026-12-14)
+
+Migrace 034 přidává opakované účtování předplatného
+(`billing_subscriptions`, `subscription_charges` – viz
+`RBOARD_RECURRING_BILLING.md`), řádnou hybridní allowance
+(per-asistent stropy na dohodě) a rekonsiliační pohled
+(`RBOARD_FINANCIAL_RECONCILIATION.md`). Pre-call autorizaci
+a ukončení běžícího hovoru ověřuje sekce Fáze 2
+v `RBOARD_COMMERCIAL_ENFORCEMENT.md`. Nasazení na Dell se řídí
+`RBOARD_PRODUCTION_PREFLIGHT.md` a vyžaduje samostatnou autorizaci;
+produkční DB má k 2026-12-14 aplikováno po migraci 030.

@@ -23,6 +23,7 @@
 import { Router, type Request, type Response } from "express";
 import { verifyWebhook } from "../vapi-webhook";
 import { ingestVapiMessage, scrubPayload, type VapiMessage } from "../vapi-ingest";
+import { authorizeAssistantRequest } from "../pricing/call-authorization";
 import { enqueue } from "../queue";
 import { log } from "../logger";
 
@@ -69,6 +70,20 @@ webhookRouter.post("/vapi", async (req: Request, res: Response) => {
   const message = (payload as { message?: unknown } | null)?.message;
   if (!message || typeof message !== "object" || Array.isArray(message)) {
     res.status(400).json({ error: "Chybí objekt message." });
+    return;
+  }
+
+  // Pre-call autorizace: odpověď je samotná funkční hodnota zprávy a
+  // Vapi na ni má jen 7,5 s. Musí jít před ingestem (který by typ
+  // ignoroval) a vrátit přesně tvar {assistantId} nebo {error}.
+  if ((message as { type?: unknown }).type === "assistant-request") {
+    const decision = await authorizeAssistantRequest(message);
+    log.info("[vapi] assistant-request rozhodnutí", {
+      authorized: decision.authorized,
+      reason: decision.reason,
+      callExternalId: decision.callExternalId ?? null,
+    });
+    res.status(200).json(decision.responseBody);
     return;
   }
 

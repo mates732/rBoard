@@ -10,6 +10,7 @@ import { claimJob, completeJob, failJob, pruneJobs, queueStats, type Job } from 
 import { syncDueRemote } from "./assistant-sync";
 import { ingestVapiMessage, type VapiMessage } from "./vapi-ingest";
 import { drainAutomations } from "./automations/engine";
+import { runDueSubscriptionBilling } from "./pricing/billing";
 
 const handlers: Record<string, (job: Job) => Promise<void>> = {
   async "usage.recompute_limits"(job) {
@@ -21,7 +22,11 @@ const handlers: Record<string, (job: Job) => Promise<void>> = {
     console.log(`[worker] notifications.email (job ${job.id}) – SMTP není nakonfigurováno`, job.payload);
   },
   async "billing.generate_monthly"(job) {
-    console.log(`[worker] billing.generate_monthly (job ${job.id}) – připraveno pro Fázi 3`, job.payload);
+    // Automatické opakované účtování předplatného (migrace 034).
+    // Idempotence na období drží databáze, takže opakovaný běh úlohy
+    // ani restart workeru nemůže období účtovat dvakrát.
+    const summary = await runDueSubscriptionBilling();
+    console.log(`[worker] billing.generate_monthly (job ${job.id})`, JSON.stringify(summary), job.payload);
   },
   async "vapi.sync_assistant"(job) {
     // Skutečné pozastavení/obnovení asistenta u Vapi + ověření odpovědi.
@@ -60,6 +65,10 @@ async function loop() {
   let lastStats = Date.now();
 
   const heartbeatFile = process.env.RBOARD_WORKER_HEARTBEAT ?? "/tmp/rboard-worker-heartbeat";
+  // Scheduler předplatného: totéž jako automatizace – periodický drain
+  // v hlavní smyčce (plus úloha pro ruční plánování). Dotaz je levný
+  // (index na next_billing_date), běh omezujeme na 1× za minutu.
+  let lastBillingRun = 0;
 
   while (running) {
     let worked = false;
@@ -74,6 +83,14 @@ async function loop() {
       // v `jobs`. Claim si drží sám; chyba jednoho běhu nezastaví frontu.
       const automations = await drainAutomations({ limit: 10 });
       if (automations.claimed > 0) worked = true;
+      if (Date.now() - lastBillingRun > 60_000) {
+        lastBillingRun = Date.now();
+        const billing = await runDueSubscriptionBilling();
+        if (billing.charged > 0 || billing.failed > 0) {
+          console.log("[worker] billing scheduler:", JSON.stringify(billing));
+          worked = true;
+        }
+      }
       const job = await claimJob();
       if (job) {
         worked = true;

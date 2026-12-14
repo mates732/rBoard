@@ -287,3 +287,118 @@ export async function resumeAssistantRemote(input: {
     detail: `Asistent znovu přiřazen k číslu ${patched.data?.number ?? input.phoneNumberId}.`,
   };
 }
+
+/**
+ * Ukončení běžícího hovoru přes live call control (podle oficiální
+ * dokumentace docs.vapi.ai/calls/call-features):
+ *   GET /call/:id                → ověření stavu, asistenta a controlUrl
+ *   POST {controlUrl} {"type":"end-call"}
+ *
+ * Pojistky: bez API klíče se nic neděje; hovor musí patřit očekávanému
+ * asistentovi a být `in-progress`. controlUrl se nikdy neskládá ručně –
+ * bere se z odpovědi Vapi (`monitor.controlUrl`). Úspěch znamená
+ * „příkaz přijat“ (200 {status:"ok"}), ne potvrzené ukončení hovoru.
+ */
+export type StopCallOutcome =
+  | { ok: true; detail: string; callStatus: string }
+  | {
+      ok: false;
+      kind: "not_configured" | "not_found" | "not_active" | "assistant_mismatch" | "http" | "network" | "timeout" | "invalid";
+      message: string;
+      status?: number;
+    };
+
+type VapiCallRecord = {
+  id?: string;
+  status?: string;
+  assistantId?: string;
+  monitor?: { controlUrl?: string };
+};
+
+async function fetchJson(
+  url: string,
+  init: { method: "GET" | "POST"; body?: unknown; headers?: Record<string, string> },
+  timeoutMs: number,
+): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; kind: "http" | "network" | "timeout" | "invalid"; message: string; status?: number }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(url, {
+      method: init.method,
+      headers: { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(init.headers ?? {}) },
+      body: init.body ? JSON.stringify(init.body) : undefined,
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      return { ok: false, kind: "http", message: `Vapi vrátil ${response.status}: ${text.slice(0, 300)}`, status: response.status };
+    }
+    try {
+      return { ok: true, status: response.status, data: (text ? JSON.parse(text) : {}) as Record<string, unknown> };
+    } catch {
+      return { ok: false, kind: "invalid", message: "Vapi vrátilo neplatný JSON." };
+    }
+  } catch (error) {
+    const aborted = controller.signal.aborted;
+    return {
+      ok: false,
+      kind: aborted ? "timeout" : "network",
+      message: aborted ? `Vapi neodpovědělo do ${timeoutMs} ms.` : `Vapi nebylo možné kontaktovat: ${String((error as Error)?.message ?? error).slice(0, 300)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function stopActiveCall(input: {
+  callExternalId: string;
+  expectedAssistantExternalId?: string | null;
+}): Promise<StopCallOutcome> {
+  const config = vapiConfig();
+  if (!config.apiKey) {
+    return { ok: false, kind: "not_configured", message: "VAPI_API_KEY není nastaven – ukončení hovoru se neprovedlo." };
+  }
+  if (!input.callExternalId) {
+    return { ok: false, kind: "invalid", message: "Chybí ID hovoru." };
+  }
+  const fetched = await fetchJson(
+    `${config.baseUrl}/call/${encodeURIComponent(input.callExternalId)}`,
+    { method: "GET", headers: { Authorization: `Bearer ${config.apiKey}` } },
+    config.timeoutMs,
+  );
+  if (!fetched.ok) {
+    if (fetched.status === 404) return { ok: false, kind: "not_found", message: fetched.message, status: 404 };
+    return { ok: false, kind: fetched.kind, message: fetched.message, status: fetched.status };
+  }
+  const call = fetched.data as VapiCallRecord;
+  if (input.expectedAssistantExternalId && call.assistantId !== input.expectedAssistantExternalId) {
+    return {
+      ok: false,
+      kind: "assistant_mismatch",
+      message: `Hovor obsluhuje jiný asistent (${call.assistantId ?? "neznámý"}) – ukončení odmítnuto.`,
+    };
+  }
+  if (call.status !== "in-progress") {
+    return { ok: false, kind: "not_active", message: `Hovor není aktivní (status: ${call.status ?? "neznámý"}) – ukončení odmítnuto.` };
+  }
+  const controlUrl = call.monitor?.controlUrl;
+  if (!controlUrl) {
+    return { ok: false, kind: "invalid", message: "Volání nemá controlUrl – live call control není k dispozici." };
+  }
+  const publicKey = process.env.VAPI_PUBLIC_API_KEY ?? "";
+  // Selhání směrování příkazu může u Vapi trvat ~30 s (oficiální docs),
+  // proto delší timeout než u běžných volání.
+  const control = await fetchJson(
+    controlUrl,
+    {
+      method: "POST",
+      body: { type: "end-call" },
+      headers: publicKey ? { Authorization: `Bearer ${publicKey}` } : {},
+    },
+    Math.max(config.timeoutMs, 35_000),
+  );
+  if (!control.ok) {
+    return { ok: false, kind: control.kind, message: control.message, status: control.status };
+  }
+  return { ok: true, detail: "Vapi přijalo příkaz end-call pro běžící hovor.", callStatus: String(call.status) };
+}

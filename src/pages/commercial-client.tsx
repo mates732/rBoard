@@ -183,6 +183,7 @@ type Overview = {
   agreement: {
     id: string; tariff_id: string; tariff_version: number; allowance_mode?: string;
     min_balance_czk?: string; suspension_threshold_czk?: string; spending_limit_czk?: string | null;
+    hybrid_assistant_caps?: Record<string, Record<string, number>>;
   } | null;
   tariff: {
     id: string; name: string; commercial_model: string; monthly_fee: string;
@@ -210,8 +211,24 @@ const STATE_LABELS: Record<string, string> = {
   MANUAL_OVERRIDE: "Ručně pozastaveno",
 };
 
+type BillingSubscription = {
+  id: string; status: string; period_months: number; billing_day: number;
+  next_billing_date: string; last_billing_period: string | null;
+  last_charge_amount_czk: string | null; last_status: string | null;
+  payment_method: string; proration_enabled: boolean;
+  last_charge_amount?: string | null; last_charge_status?: string | null;
+};
+
+const BILLING_STATE_LABELS: Record<string, string> = {
+  active: "Aktivní", paused: "Pozastavený", cancelled: "Zrušený", expired: "Uplynulý",
+  due: "Předepsáno (neinkasováno)", paid: "Inkasováno", failed: "Selhalo", skipped: "Přeskočeno",
+};
+
 export function ClientFinancialPanel({ clientId }: { clientId: string }) {
   const { data, loading, error, reload } = useApi<Overview>(`/admin/pricing/clients/${clientId}/financial-overview`);
+  const billing = useApi<{ subscriptions: BillingSubscription[] }>(`/admin/pricing/subscriptions?client_id=${clientId}`);
+  const [charges, setCharges] = useState<Record<string, unknown>[]>([]);
+  const [hybridCaps, setHybridCaps] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -249,6 +266,7 @@ export function ClientFinancialPanel({ clientId }: { clientId: string }) {
       await action();
       setToast(success);
       void reload();
+      void billing.reload();
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : "Požadavek se nezdařil.");
     } finally {
@@ -318,7 +336,7 @@ export function ClientFinancialPanel({ clientId }: { clientId: string }) {
       <Card title="Asistenti a limity" subtitle="Stav asistenta a spotřeba v tomto období">
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Asistent</th><th>Stav</th><th className="num">Hlas (min)</th><th className="num">Tržba</th><th /></tr></thead>
+            <thead><tr><th>Asistent</th><th>Stav</th><th className="num">Hlas (min)</th><th className="num">Tržba</th>{data.agreement?.allowance_mode === "hybrid" && <th className="num">Hybridní strop (min)</th>}<th /></tr></thead>
             <tbody>
               {data.assistants.map((a) => (
                 <tr key={a.id}>
@@ -326,6 +344,30 @@ export function ClientFinancialPanel({ clientId }: { clientId: string }) {
                   <td>{a.budget_paused ? "pozastaven limitem" : a.status}{data.assistantLimits.filter((l) => l.assistant_id === a.id).map((l) => <div className="cell-sub" key={l.id}>limit {l.dimension}: {num(Number(l.monthly_limit))}/měs.</div>)}</td>
                   <td className="num">{num(a.voice_quantity)}</td>
                   <td className="num">{czk2(a.amount_czk)}</td>
+                  {data.agreement?.allowance_mode === "hybrid" && (
+                    <td className="num">
+                      <span className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
+                        <input
+                          className="input num"
+                          style={{ width: 90 }}
+                          inputMode="decimal"
+                          placeholder={data.agreement.hybrid_assistant_caps?.voice_minutes?.[a.id] ? String(data.agreement.hybrid_assistant_caps.voice_minutes[a.id]) : "bez stropu"}
+                          value={hybridCaps[a.id] ?? ""}
+                          onChange={(e) => setHybridCaps((f) => ({ ...f, [a.id]: e.target.value }))}
+                        />
+                        <button className="btn ghost sm" disabled={busy} onClick={() => void run(async () => {
+                          await api(`/admin/pricing/agreements/${data.agreement!.id}/hybrid-caps`, {
+                            method: "PATCH",
+                            body: JSON.stringify({
+                              dimension: "voice_minutes",
+                              assistantId: a.id,
+                              quantity: (hybridCaps[a.id] ?? "").trim() === "" ? null : Number(hybridCaps[a.id]),
+                            }),
+                          });
+                        }, "Hybridní strop asistenta uložen.")}>Uložit</button>
+                      </span>
+                    </td>
+                  )}
                   <td className="num">
                     {a.budget_paused ? (
                       <button className="btn ghost sm" disabled={busy} onClick={() => void run(async () => { await api(`/admin/pricing/assistants/${a.id}/reactivate`, { method: "POST", body: "{}" }); }, "Asistent reaktivován po kontrole limitů.")}>Reaktivovat</button>
@@ -490,6 +532,88 @@ export function ClientFinancialPanel({ clientId }: { clientId: string }) {
           </p>
         </Card>
       </div>
+
+      <Card title="Opakované účtování předplatného" subtitle="Automatické účtování podle plánu; předpis se nezaměňuje se zaplacenou externí platbou">
+        {billing.loading && <div className="skeleton" style={{ height: 80 }} />}
+        {billing.error && <Empty>Plán účtování se nepodařilo načíst. <button className="btn ghost sm" onClick={() => void billing.reload()}>Zkusit znovu</button></Empty>}
+        {!billing.loading && !billing.error && (() => {
+          const subs = billing.data?.subscriptions ?? [];
+          const sub = subs.find((s) => s.status === "active" || s.status === "paused") ?? subs[0];
+          if (!sub) {
+            return (
+              <div>
+                <p className="cell-sub">Zatím není nastaven plán opakovaného účtování.</p>
+                <button
+                  className="btn sm"
+                  disabled={busy || !data.agreement}
+                  onClick={() => void run(async () => {
+                    await api("/admin/pricing/subscriptions", {
+                      method: "POST",
+                      body: JSON.stringify({ clientId, agreementId: data.agreement!.id }),
+                    });
+                  }, "Plán opakovaného účtování založen.")}
+                >
+                  Založit plán z aktivní dohody
+                </button>
+                {!data.agreement && <p className="cell-sub" style={{ marginTop: 6 }}>Nejprve je potřeba aktivní dohoda.</p>}
+              </div>
+            );
+          }
+          const act = (action: string, label: string) => (
+            <button className="btn ghost sm" disabled={busy} onClick={() => void run(async () => {
+              await api(`/admin/pricing/subscriptions/${sub.id}/${action}`, { method: "POST", body: "{}" });
+            }, label)}>{label.replace(/^Plán /, "")}</button>
+          );
+          return (
+            <div>
+              <div className="grid grid-4">
+                <Kpi label="Stav plánu" value={BILLING_STATE_LABELS[sub.status] ?? sub.status} foot={`den účtování: ${sub.billing_day}.`} />
+                <Kpi label="Příští účtování" value={String(sub.next_billing_date).slice(0, 10)} foot={`perioda ${sub.period_months} měs.`} />
+                <Kpi label="Poslední období" value={sub.last_billing_period ? String(sub.last_billing_period).slice(0, 10) : "—"} foot={sub.last_status ? (BILLING_STATE_LABELS[sub.last_status] ?? sub.last_status) : "bez účtování"} />
+                <Kpi label="Poslední částka" value={sub.last_charge_amount_czk != null ? czk2(Number(sub.last_charge_amount_czk)) : "—"} foot={sub.payment_method === "prepaid_credit" ? "inkaso z kreditu" : "bez brány: jen předpis"} />
+              </div>
+              <div className="row wrap" style={{ gap: 8, marginTop: 10 }}>
+                {sub.status === "active" && act("pause", "Plán pozastavit")}
+                {sub.status === "paused" && act("resume", "Plán obnovit")}
+                {(sub.status === "active" || sub.status === "paused") && act("cancel", "Plán zrušit")}
+                {(sub.status === "active" || sub.status === "paused") && (
+                  <button className="btn ghost sm" disabled={busy} onClick={() => void run(async () => {
+                    await api(`/admin/pricing/subscriptions/${sub.id}/run-now`, { method: "POST", body: "{}" });
+                  }, "Období zaúčtováno nyní.")}>Zaúčtovat následující období nyní</button>
+                )}
+                {sub.last_status === "failed" && (
+                  <button className="btn ghost sm" disabled={busy} onClick={() => void run(async () => {
+                    await api(`/admin/pricing/subscriptions/${sub.id}/retry`, { method: "POST", body: "{}" });
+                  }, "Opakování účtování dokončeno.")}>Zkusit znovu selhané účtování</button>
+                )}
+                <button className="btn ghost sm" disabled={busy} onClick={() => void run(async () => {
+                  const detail = await api<{ charges: Record<string, unknown>[] }>(`/admin/pricing/subscriptions/${sub.id}`);
+                  setCharges(detail.charges ?? []);
+                }, "Historie účtování načtena.")}>Historie účtování</button>
+              </div>
+              {charges.length > 0 && (
+                <div className="table-wrap" style={{ marginTop: 10 }}>
+                  <table>
+                    <thead><tr><th>Období</th><th className="num">Částka</th><th>Stav</th><th>Kanál</th><th className="num">Pokusy</th><th>Důvod</th></tr></thead>
+                    <tbody>
+                      {charges.map((c) => (
+                        <tr key={String(c.id)}>
+                          <td>{String(c.period_key).slice(0, 10)}</td>
+                          <td className="num">{czk2(Number(c.amount_czk))}</td>
+                          <td>{BILLING_STATE_LABELS[String(c.status)] ?? String(c.status)}</td>
+                          <td>{String(c.payment_method)}</td>
+                          <td className="num">{num(Number(c.attempts))}</td>
+                          <td>{String(c.failure_reason ?? "")}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+      </Card>
 
       <Card title="Finanční ledger" subtitle="Neměnné pohyby zákazníka (posledních 30)">
         <div className="table-wrap">

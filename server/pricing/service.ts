@@ -705,14 +705,15 @@ export async function resolveActiveAgreement(q: QueryFn, clientId: string, onDat
     allowance_mode: string; min_balance_czk: string; suspension_threshold_czk: string;
     auto_recharge_amount_czk: string | null; auto_recharge_threshold_czk: string | null;
     low_balance_threshold_czk: string | null; notify_customer_on_limit: boolean;
-    warning_thresholds: number[];
+    warning_thresholds: number[]; hybrid_assistant_caps: Record<string, Record<string, number>>; expires_at: string | null;
   }>(
     q,
     `SELECT id, client_id, tariff_id, tariff_version, custom_monthly_fee,
             discount_percent, overrides, spending_limit_czk, allowance_mode,
             min_balance_czk, suspension_threshold_czk, auto_recharge_amount_czk,
             auto_recharge_threshold_czk, low_balance_threshold_czk,
-            notify_customer_on_limit, warning_thresholds
+            notify_customer_on_limit, warning_thresholds,
+            hybrid_assistant_caps, expires_at
        FROM customer_agreements
       WHERE client_id = $1 AND status = 'active' AND effective_from <= $2::date
         AND (expires_at IS NULL OR expires_at >= $2::date)
@@ -739,6 +740,8 @@ export type AgreementInput = {
   lowBalanceThresholdCzk?: number | string | null;
   notifyCustomerOnLimit?: boolean;
   warningThresholds?: number[];
+  /** Hybridní stropy: { dimenze: { assistantId: množství } }. */
+  hybridAssistantCaps?: Record<string, Record<string, number | string>>;
 };
 
 /**
@@ -775,12 +778,14 @@ export async function createAgreementTx(
        (client_id, tariff_id, tariff_version, status, effective_from, expires_at,
         custom_monthly_fee, discount_percent, spending_limit_czk, overrides, notes, created_by,
          allowance_mode, min_balance_czk, suspension_threshold_czk, auto_recharge_amount_czk,
-         auto_recharge_threshold_czk, low_balance_threshold_czk, notify_customer_on_limit, warning_thresholds)
-     VALUES ($1,$2,$3,'active',COALESCE($4::date, current_date),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+         auto_recharge_threshold_czk, low_balance_threshold_czk, notify_customer_on_limit, warning_thresholds,
+        hybrid_assistant_caps)
+     VALUES ($1,$2,$3,'active',COALESCE($4::date, current_date),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
      RETURNING id, client_id, tariff_id, tariff_version, status, effective_from, expires_at,
                custom_monthly_fee, discount_percent, spending_limit_czk, overrides, notes, version,
                allowance_mode, min_balance_czk, suspension_threshold_czk, auto_recharge_amount_czk,
-               auto_recharge_threshold_czk, low_balance_threshold_czk, notify_customer_on_limit, warning_thresholds`,
+               auto_recharge_threshold_czk, low_balance_threshold_czk, notify_customer_on_limit, warning_thresholds,
+       hybrid_assistant_caps`,
     [
       input.clientId,
       input.tariffId,
@@ -811,6 +816,7 @@ export async function createAgreementTx(
         : String(input.lowBalanceThresholdCzk),
       input.notifyCustomerOnLimit ?? true,
       JSON.stringify(input.warningThresholds ?? [80, 90, 100]),
+      JSON.stringify(input.hybridAssistantCaps ?? {}),
     ],
   );
   return rows[0] ?? null;
@@ -897,4 +903,17 @@ export async function convertAmountToCzkCents(
     base: from,
     quote: "CZK",
   };
+}
+
+/** Hybridní strop asistenta pro dimenzi z dohody, nebo null. */
+export function hybridCapFor(
+  agreement: { allowance_mode?: string; hybrid_assistant_caps?: Record<string, Record<string, number>> } | null | undefined,
+  dimension: string,
+  assistantId: string,
+): number | null {
+  if (!agreement || agreement.allowance_mode !== "hybrid") return null;
+  const raw = agreement.hybrid_assistant_caps?.[dimension]?.[assistantId];
+  if (raw === undefined || raw === null) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }

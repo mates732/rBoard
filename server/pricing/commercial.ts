@@ -1,7 +1,7 @@
 import { lockPool, one, type QueryFn } from "../db";
 import { fromCents, toCents } from "../money";
 import { num } from "../metrics";
-import { resolveActiveAgreement, tariffLinesForAgreement } from "./service";
+import { hybridCapFor, resolveActiveAgreement, tariffLinesForAgreement } from "./service";
 
 export const CUSTOMER_SCOPE_ASSISTANT = "00000000-0000-0000-0000-000000000000";
 
@@ -52,6 +52,7 @@ export type CommercialAssessment = {
   usedShared: number;
   usedAssistant: number;
   hardLimitQuantity: number | null;
+  hybridAssistantCap: number | null;
   assistantLimit: number | null;
   assistantSpendingLimitCents: number | null;
   spendingLimitCents: number | null;
@@ -162,6 +163,7 @@ export async function assessCommercial(
     usedShared: Number(usedSharedRow?.quantity ?? 0),
     usedAssistant: Number(usedAssistantRow?.quantity ?? 0),
     hardLimitQuantity: hardLimitRaw === null || hardLimitRaw === undefined ? null : Number(hardLimitRaw),
+    hybridAssistantCap: hybridCapFor(agreement, dimension, input.assistantId),
     assistantLimit: assistantLimitRow ? Number(assistantLimitRow.monthly_limit) : null,
     assistantSpendingLimitCents: assistantLimitRow?.spending_limit_czk
       ? toCents(assistantLimitRow.spending_limit_czk)
@@ -221,6 +223,9 @@ export function evaluateCommercialState(
   if (a.assistantLimit !== null && a.assistantLimit > 0) {
     candidates.push((after.usedAssistant / a.assistantLimit) * 100);
   }
+  if (a.hybridAssistantCap !== null && a.hybridAssistantCap > 0) {
+    candidates.push((after.usedAssistant / a.hybridAssistantCap) * 100);
+  }
   if (a.spendingLimitCents !== null && a.spendingLimitCents > 0) {
     candidates.push((after.spentCents / a.spendingLimitCents) * 100);
   }
@@ -231,6 +236,7 @@ export function evaluateCommercialState(
     reasons.push("included_allowance_exhausted_overage_disabled");
   }
   if (a.assistantLimit !== null && after.usedAssistant >= a.assistantLimit) reasons.push("assistant_limit_reached");
+  if (a.hybridAssistantCap !== null && after.usedAssistant >= a.hybridAssistantCap) reasons.push("hybrid_assistant_cap_reached");
   if (a.spendingLimitCents !== null && after.spentCents >= a.spendingLimitCents) reasons.push("spending_limit_reached");
   if (a.isPrepaid && after.balanceCents <= a.suspensionThresholdCents) reasons.push("prepaid_balance_at_or_below_suspension_threshold");
   if (flags.missingPrice) reasons.push("missing_overage_price");

@@ -230,6 +230,8 @@ export function AdminPricingEngine() {
         run={run}
         reloadAll={reloadAll}
       />
+      <ReconciliationCard clientList={clientList} />
+      <ReadinessCard />
     </div>
   );
 }
@@ -887,6 +889,124 @@ function AdjustmentsCard({ rows, clientList, busy, run, reloadAll }: CardProps &
         </div>
         <div style={{ marginTop: 12 }}><button className="btn" disabled={busy} type="submit">Přidat úpravu</button></div>
       </form>
+    </Card>
+  );
+}
+
+
+/** Rekonsiliace odhadovaných a skutečných nákladů poskytovatele (fáze 2). */
+function ReconciliationCard({ clientList }: { clientList: ClientRow[] }) {
+  const [clientId, setClientId] = useState("");
+  const [provider, setProvider] = useState("");
+  const [status, setStatus] = useState("");
+  const params = new URLSearchParams();
+  if (clientId) params.set("client_id", clientId);
+  if (provider) params.set("provider", provider);
+  if (status) params.set("status", status);
+  const query = params.toString();
+  const { data, loading, error, reload } = useApi<any>(`/admin/pricing/reconciliation${query ? `?${query}` : ""}`);
+  const totals = data?.totals;
+  return (
+    <Card title="Rekonsiliace nákladů poskytovatele" subtitle="Odhad vs. skutečně hlášená cena; chybějící skutečnost se nikdy nedosazuje">
+      <div className="form-grid" style={{ marginBottom: 10 }}>
+        <div className="field">
+          <label>Klient</label>
+          <select className="select" value={clientId} onChange={(e) => setClientId(e.target.value)}>
+            <option value="">Všichni klienti</option>
+            {clientList.map((c) => <option key={c.id} value={c.id}>{c.company_name}</option>)}
+          </select>
+        </div>
+        <div className="field">
+          <label>Poskytovatel</label>
+          <input className="input" value={provider} onChange={(e) => setProvider(e.target.value)} placeholder="např. vapi" />
+        </div>
+        <div className="field">
+          <label>Stav</label>
+          <select className="select" value={status} onChange={(e) => setStatus(e.target.value)}>
+            <option value="">Vše</option>
+            <option value="estimated">Jen odhad</option>
+            <option value="actual">Se skutečností</option>
+            <option value="unconverted">Nepřevedeno (chybí kurz)</option>
+            <option value="manual">Ručně srovnáno</option>
+          </select>
+        </div>
+      </div>
+      {loading && <div className="skeleton" style={{ height: 90 }} />}
+      {error && <Empty>{error} <button className="btn ghost sm" onClick={() => void reload()}>Zkusit znovu</button></Empty>}
+      {!loading && !error && totals && (
+        <>
+          <div className="grid grid-4">
+            <Kpi label="Odhadované náklady" value={czk2(Number(totals.estimated_czk))} foot={`${num(Number(totals.events))} událostí`} />
+            <Kpi label="Skutečné náklady" value={czk2(Number(totals.actual_czk))} foot={`${num(Number(totals.actual_events))} událostí se skutečnou cenou`} />
+            <Kpi label="Rozdíl (skutečnost − odhad)" value={czk2(Number(totals.variance_czk))} foot="jen události s oběma hodnotami" />
+            <Kpi label="Nesrovnané události" value={num(Number(totals.unreconciled))} foot={`${num(Number(totals.unconverted_events))} bez FX kurzu`} />
+          </div>
+          <div className="table-wrap" style={{ marginTop: 10 }}>
+            <table>
+              <thead><tr><th>Čas</th><th>Klient</th><th>Asistent</th><th>Poskytovatel</th><th>Stav</th><th className="num">Odhad</th><th className="num">Skutečnost</th><th className="num">Rozdíl</th><th>Reference</th></tr></thead>
+              <tbody>
+                {(data.records ?? []).map((r: any) => (
+                  <tr key={r.id}>
+                    <td>{String(r.occurred_at).slice(0, 16).replace("T", " ")}</td>
+                    <td>{r.company_name ?? "—"}</td>
+                    <td>{r.assistant_name ?? "—"}</td>
+                    <td>{r.provider}</td>
+                    <td>{r.status}</td>
+                    <td className="num">{r.estimated_czk == null ? "—" : czk2(Number(r.estimated_czk))}</td>
+                    <td className="num">{r.actual_czk == null ? "—" : czk2(Number(r.actual_czk))}</td>
+                    <td className="num">{r.variance_czk == null ? "—" : czk2(Number(r.variance_czk))}</td>
+                    <td>{r.provider_reference || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {(data.records ?? []).length === 0 && <Empty>Žádné záznamy nákladů pro zvolené filtry.</Empty>}
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
+
+/** Interní checklist produkční připravenosti (bez tajných hodnot). */
+function ReadinessCard() {
+  const { data, loading, error, reload } = useApi<any>("/admin/pricing/readiness");
+  const rows: Array<[string, boolean | null, string]> = data
+    ? [
+        ["Migrace cenového enginu (031)", data.migrations?.pricingReady ?? null, (data.migrations?.tablesPresent ?? []).join(", ") || "tabulky chybí"],
+        ["Komerční vynucení a ledger (032)", data.migrations?.commercialReady ?? null, "financial_ledger + limity"],
+        ["Opakované účtování (034)", data.migrations?.billingReady ?? null, "billing_subscriptions + subscription_charges"],
+        ["Scheduler předplatného", Array.isArray(data.billing?.byStatus), Array.isArray(data.billing?.byStatus) ? data.billing.byStatus.map((s: any) => `${s.status}: ${s.count}`).join(", ") || "žádné plány" : "nedostupné"],
+        ["Idempotence účtování", Array.isArray(data.billing?.charges), Array.isArray(data.billing?.charges) ? data.billing.charges.map((s: any) => `${s.status}: ${s.count}`).join(", ") || "zatím žádné účty" : "nedostupné"],
+        ["Platební brána", Boolean(data.paymentGateway?.configured), `kanál: ${data.paymentGateway?.kind ?? "none"} (bez brány se účty hlásí jen jako předepsané)`],
+        ["Vapi integrace", Boolean(data.vapi?.configured), data.vapi?.configured ? "API klíč nastaven" : "API klíč nenastaven – vzdálené akce se neprovedou"],
+        ["Výchozí odhad hlasu", Boolean(data.reconciliation?.voiceDefaultComponent), "komponenta vapi-voice-default (0,10 USD/min)"],
+        ["Rekonsiliace nákladů", Array.isArray(data.reconciliation?.byStatus), Array.isArray(data.reconciliation?.byStatus) ? data.reconciliation.byStatus.map((s: any) => `${s.status}: ${s.count}`).join(", ") || "žádné záznamy" : "nedostupné"],
+      ]
+    : [];
+  return (
+    <Card title="Produkční připravenost" subtitle="Interní přehled stavu nasazení a finančních subsystémů">
+      {loading && <div className="skeleton" style={{ height: 90 }} />}
+      {error && <Empty>{error} <button className="btn ghost sm" onClick={() => void reload()}>Zkusit znovu</button></Empty>}
+      {!loading && !error && data && (
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Oblast</th><th>Stav</th><th>Detail</th></tr></thead>
+            <tbody>
+              {rows.map(([label, ok, detail]) => (
+                <tr key={label}>
+                  <td>{label}</td>
+                  <td>{ok === null ? "neznámé" : ok ? "připraveno" : "chybí"}</td>
+                  <td>{detail}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="cell-sub" style={{ marginTop: 8 }}>
+            Přesné verze migrací ověřuje deploy preflight proti produkční databázi. {data.generatedAt ? `Aktualizováno: ${String(data.generatedAt).slice(0, 19).replace("T", " ")}.` : ""}
+          </p>
+        </div>
+      )}
     </Card>
   );
 }

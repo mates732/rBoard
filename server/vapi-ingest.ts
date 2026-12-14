@@ -571,6 +571,7 @@ async function resolveCallPricing(
     allowanceMode: assessment.allowanceMode,
     overageEnabled: assessment.overageEnabled,
     hardLimitQuantity: assessment.hardLimitQuantity,
+    hybridAssistantCap: assessment.hybridAssistantCap,
     assistantLimit: assessment.assistantLimit,
     spendingLimitCents: assessment.spendingLimitCents,
     balanceCentsBefore: assessment.balanceCents,
@@ -605,6 +606,7 @@ async function resolveCallPricing(
   snapshot.tariff = tariff;
   snapshot.tariffLine = line ?? null;
   snapshot.includedQuantity = assessment.includedQuantity;
+  snapshot.hybridAssistantCap = assessment.hybridAssistantCap;
 
   const perAssistant = assessment.allowanceMode === "per_assistant";
   const scopeUsedBefore = perAssistant ? assessment.usedAssistant : assessment.usedShared;
@@ -618,6 +620,13 @@ async function resolveCallPricing(
     hardRemaining = Math.min(
       hardRemaining,
       Math.max(0, assessment.assistantLimit - assessment.usedAssistant),
+    );
+  }
+  // Hybrid: sdílený pool (výše) + individuální strop tohoto asistenta.
+  if (assessment.hybridAssistantCap !== null) {
+    hardRemaining = Math.min(
+      hardRemaining,
+      Math.max(0, assessment.hybridAssistantCap - assessment.usedAssistant),
     );
   }
   const freeRemaining = Math.min(scopeRemaining, hardRemaining);
@@ -813,7 +822,9 @@ async function applyCommercialOutcome(
     });
     const assistantOnly =
       evaluation.reasons.length > 0 &&
-      evaluation.reasons.every((r) => r === "assistant_limit_reached");
+      evaluation.reasons.every(
+        (r) => r === "assistant_limit_reached" || r === "hybrid_assistant_cap_reached",
+      );
     const paused = await pauseAssistantsForLimit(
       poolQuery,
       assistant.client_id,

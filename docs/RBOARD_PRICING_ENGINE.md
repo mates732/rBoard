@@ -112,3 +112,16 @@ webhook ani rozpočtování, ale cenový engine do té chvíle nic nepočítá.
 - `RBOARD_FINANCIAL_CALCULATOR.md` – kalkulačka, markup vs. marže, scénáře
 - `RBOARD_PROVIDER_COST_INTEGRATION.md` – odhad vs. skutečnost, rekonsiliace
 - `RBOARD_FINANCIAL_TEST_RESULTS.md` – naměřené výsledky testů
+
+
+## Fáze 2 – produkční připravenost (2026-12-14)
+
+Migrace 034 přidává opakované účtování předplatného
+(`billing_subscriptions`, `subscription_charges` – viz
+`RBOARD_RECURRING_BILLING.md`), řádnou hybridní allowance
+(per-asistent stropy na dohodě) a rekonsiliační pohled
+(`RBOARD_FINANCIAL_RECONCILIATION.md`). Pre-call autorizaci
+a ukončení běžícího hovoru ověřuje sekce Fáze 2
+v `RBOARD_COMMERCIAL_ENFORCEMENT.md`. Nasazení na Dell se řídí
+`RBOARD_PRODUCTION_PREFLIGHT.md` a vyžaduje samostatnou autorizaci;
+produkční DB má k 2026-12-14 aplikováno po migraci 030.

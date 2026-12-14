@@ -66,6 +66,16 @@ import {
   withCommercialLock,
   writeLedger,
 } from "../pricing/commercial";
+import {
+  cycleStartBefore,
+  firstBillingDate,
+  isoDateOnly,
+  pragueToday,
+  retrySubscription,
+  rollForwardNextBillingDate,
+  runSubscriptionNow,
+} from "../pricing/billing";
+import { stopActiveCall, vapiConfigured } from "../vapi";
 
 const adminCtx = (user: SessionUser) => ({ userId: user.id, role: "admin" as const, clientId: null });
 
@@ -791,7 +801,8 @@ pricingAdminRouter.get("/agreements", async (req, res) => {
               a.tariff_version, a.status, a.effective_from, a.expires_at,
               a.custom_monthly_fee, a.discount_percent, a.spending_limit_czk, a.overrides, a.notes, a.version,
               a.allowance_mode, a.min_balance_czk, a.suspension_threshold_czk, a.auto_recharge_amount_czk,
-              a.auto_recharge_threshold_czk, a.low_balance_threshold_czk, a.notify_customer_on_limit, a.warning_thresholds
+              a.auto_recharge_threshold_czk, a.low_balance_threshold_czk, a.notify_customer_on_limit, a.warning_thresholds,
+              a.hybrid_assistant_caps
          FROM customer_agreements a
          JOIN clients c ON c.id = a.client_id
          JOIN tariffs t ON t.id = a.tariff_id
@@ -822,6 +833,9 @@ const agreementSchema = z.object({
   lowBalanceThresholdCzk: moneyInput.nullable().optional(),
   notifyCustomerOnLimit: z.boolean().optional(),
   warningThresholds: z.array(z.number().min(1).max(100)).max(10).optional(),
+  hybridAssistantCaps: z
+    .record(z.string(), z.record(z.string(), z.union([z.number().nonnegative().max(1_000_000_000), z.string().regex(/^\d+(\.\d+)?$/)])))
+    .optional(),
 });
 
 pricingAdminRouter.post("/agreements", async (req, res) => {
@@ -1408,6 +1422,420 @@ pricingAdminRouter.post("/clients/:clientId/credit", async (req, res) => {
   } catch {
     res.status(500).json({ error: "Kredit se nepodařilo připsat." });
   }
+});
+
+/* ------------------------------------------------------------------ */
+/* Hybridní stropy asistentů (fáze 2)                                  */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.patch("/agreements/:id/hybrid-caps", async (req, res) => {
+  const parsed = z
+    .object({
+      dimension: z.string().trim().min(1).max(80),
+      assistantId: z.string().uuid(),
+      quantity: z.union([z.number().nonnegative().max(1_000_000_000), z.string().regex(/^\d+(\.\d+)?$/)]).nullable(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný požadavek." });
+  const user = req.user!;
+  const result = await withTenant(adminCtx(user), async (q) => {
+    const agreement = await one<{ id: string; client_id: string; allowance_mode: string; hybrid_assistant_caps: Record<string, Record<string, number>> }>(
+      q,
+      `SELECT id, client_id, allowance_mode, hybrid_assistant_caps FROM customer_agreements WHERE id = $1 FOR UPDATE`,
+      [req.params.id],
+    );
+    if (!agreement) return null;
+    const assistant = await one<{ id: string }>(
+      q,
+      `SELECT id FROM assistants WHERE id = $1 AND client_id = $2`,
+      [parsed.data.assistantId, agreement.client_id],
+    );
+    if (!assistant) return { invalid: true as const };
+    const caps: Record<string, Record<string, number>> = { ...(agreement.hybrid_assistant_caps ?? {}) };
+    const dim = { ...(caps[parsed.data.dimension] ?? {}) };
+    if (parsed.data.quantity === null) delete dim[parsed.data.assistantId];
+    else dim[parsed.data.assistantId] = Number(parsed.data.quantity);
+    caps[parsed.data.dimension] = dim;
+    await q(`UPDATE customer_agreements SET hybrid_assistant_caps = $2::jsonb WHERE id = $1`, [
+      agreement.id,
+      JSON.stringify(caps),
+    ]);
+    await audit(q, user, "pricing.hybrid_cap_updated", "customer_agreement", agreement.id, agreement.client_id, {
+      dimension: parsed.data.dimension,
+      assistantId: parsed.data.assistantId,
+      quantity: parsed.data.quantity,
+      allowanceMode: agreement.allowance_mode,
+    });
+    return { id: agreement.id, hybridAssistantCaps: caps };
+  });
+  if (!result) return res.status(404).json({ error: "Dohoda nenalezena." });
+  if ("invalid" in result) return res.status(400).json({ error: "Asistent nepatří k dohodě klienta." });
+  res.json(result);
+});
+
+/* ------------------------------------------------------------------ */
+/* Automatické opakované účtování (fáze 2, migrace 034)                */
+/* ------------------------------------------------------------------ */
+
+const subscriptionCreateSchema = z.object({
+  clientId: z.string().uuid(),
+  agreementId: z.string().uuid(),
+  billingDay: z.number().int().min(1).max(31).optional(),
+  periodMonths: z.number().int().min(1).max(24).optional(),
+  prorationEnabled: z.boolean().optional(),
+  maxAttempts: z.number().int().min(1).max(10).optional(),
+  paymentMethod: z.enum(["none", "prepaid_credit", "manual", "gateway"]).optional(),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+pricingAdminRouter.post("/subscriptions", async (req, res) => {
+  const parsed = subscriptionCreateSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný požadavek." });
+  const user = req.user!;
+  const input = parsed.data;
+  const result = await withTenant(adminCtx(user), async (q) => {
+    const agreement = await one<{ id: string; client_id: string; tariff_id: string }>(
+      q,
+      `SELECT a.id, a.client_id, a.tariff_id FROM customer_agreements a WHERE a.id = $1`,
+      [input.agreementId],
+    );
+    if (!agreement || agreement.client_id !== input.clientId) return { status: 400 as const };
+    const existing = await one<{ id: string }>(
+      q,
+      `SELECT id FROM billing_subscriptions WHERE agreement_id = $1`,
+      [input.agreementId],
+    );
+    if (existing) return { status: 409 as const, subscriptionId: existing.id };
+    const tariff = await one<{ commercial_model: string }>(
+      q,
+      `SELECT commercial_model FROM tariffs WHERE id = $1`,
+      [agreement.tariff_id],
+    );
+    const anchor = input.startDate ?? pragueToday();
+    const billingDay = input.billingDay ?? Number(anchor.slice(8, 10));
+    const periodMonths = input.periodMonths ?? 1;
+    const nextBillingDate = input.prorationEnabled
+      ? cycleStartBefore(anchor, periodMonths, billingDay)
+      : firstBillingDate(anchor, periodMonths, billingDay);
+    const paymentMethod =
+      input.paymentMethod ?? (String(tariff?.commercial_model ?? "") === "prepaid" ? "prepaid_credit" : "none");
+    const created = await one<Record<string, unknown>>(
+      q,
+      `INSERT INTO billing_subscriptions (
+         client_id, agreement_id, status, period_months, billing_day, anchor_date,
+         next_billing_date, proration_enabled, max_attempts, payment_method, created_by)
+       VALUES ($1,$2,'active',$3,$4,$5,$6,$7,$8,$9,$10)
+       RETURNING *`,
+      [
+        input.clientId, input.agreementId, periodMonths, billingDay, anchor, nextBillingDate,
+        input.prorationEnabled ?? false, input.maxAttempts ?? 3, paymentMethod, user.id,
+      ],
+    );
+    await audit(q, user, "pricing.subscription_created", "billing_subscription", String(created!.id), input.clientId, {
+      agreementId: input.agreementId, nextBillingDate, periodMonths, billingDay, paymentMethod,
+    });
+    return { status: 201 as const, subscription: created };
+  });
+  if (result.status === 400) return res.status(400).json({ error: "Dohoda nepatří klientovi." });
+  if (result.status === 409) return res.status(409).json({ error: "Pro tuto dohodu už plán existuje.", subscriptionId: result.subscriptionId });
+  res.status(201).json({ subscription: result.subscription });
+});
+
+pricingAdminRouter.get("/subscriptions", async (req, res) => {
+  const user = req.user!;
+  const clientId = typeof req.query.client_id === "string" && req.query.client_id ? req.query.client_id : null;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT s.*, c.company_name,
+              (SELECT amount_czk FROM subscription_charges ch
+                WHERE ch.subscription_id = s.id ORDER BY ch.created_at DESC LIMIT 1) AS last_charge_amount,
+              (SELECT status FROM subscription_charges ch
+                WHERE ch.subscription_id = s.id ORDER BY ch.created_at DESC LIMIT 1) AS last_charge_status
+         FROM billing_subscriptions s
+         JOIN clients c ON c.id = s.client_id
+        WHERE ($1::uuid IS NULL OR s.client_id = $1)
+        ORDER BY s.next_billing_date, s.created_at DESC`,
+      [clientId],
+    );
+    return rows;
+  });
+  res.json({ subscriptions: data });
+});
+
+pricingAdminRouter.get("/subscriptions/:id", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const subscription = await one<Record<string, unknown>>(
+      q,
+      `SELECT * FROM billing_subscriptions WHERE id = $1`,
+      [req.params.id],
+    );
+    if (!subscription) return null;
+    const charges = await q<Record<string, unknown>>(
+      `SELECT * FROM subscription_charges WHERE subscription_id = $1 ORDER BY period_key DESC LIMIT 50`,
+      [req.params.id],
+    );
+    const totals = await one<Record<string, unknown>>(
+      q,
+      `SELECT status, count(*)::int AS count, coalesce(sum(amount_czk),0) AS amount_czk
+         FROM subscription_charges WHERE subscription_id = $1 GROUP BY status`,
+      [req.params.id],
+    ).catch(() => null);
+    return { subscription, charges, totals };
+  });
+  if (!data) return res.status(404).json({ error: "Plán nenalezen." });
+  res.json(data);
+});
+
+async function loadSubscription(req: { params: { id: string } }, user: SessionUser) {
+  return withTenant(adminCtx(user), (q) =>
+    one<Record<string, unknown>>(q, `SELECT * FROM billing_subscriptions WHERE id = $1`, [req.params.id]),
+  );
+}
+
+pricingAdminRouter.post("/subscriptions/:id/run-now", async (req, res) => {
+  const user = req.user!;
+  const sub = await loadSubscription(req, user);
+  if (!sub) return res.status(404).json({ error: "Plán nenalezen." });
+  const summary = await runSubscriptionNow(String(sub.id), { id: user.id, email: user.email });
+  const refreshed = await loadSubscription(req, user);
+  res.json({ summary, subscription: refreshed });
+});
+
+pricingAdminRouter.post("/subscriptions/:id/retry", async (req, res) => {
+  const user = req.user!;
+  const sub = await loadSubscription(req, user);
+  if (!sub) return res.status(404).json({ error: "Plán nenalezen." });
+  const summary = await retrySubscription(String(sub.id), { id: user.id, email: user.email });
+  const refreshed = await loadSubscription(req, user);
+  res.json({ summary, subscription: refreshed });
+});
+
+pricingAdminRouter.post("/subscriptions/:id/:action", async (req, res) => {
+  const action = req.params.action;
+  if (action !== "pause" && action !== "resume" && action !== "cancel") {
+    return res.status(404).json({ error: "Neznámá akce." });
+  }
+  const user = req.user!;
+  const result = await withTenant(adminCtx(user), async (q) => {
+    const sub = await one<Record<string, unknown>>(
+      q,
+      `SELECT * FROM billing_subscriptions WHERE id = $1 FOR UPDATE`,
+      [req.params.id],
+    );
+    if (!sub) return null;
+    const status = String(sub.status);
+    if (action === "pause") {
+      if (status === "cancelled" || status === "expired") return { conflict: true as const };
+      await q(`UPDATE billing_subscriptions SET status = 'paused', updated_at = now() WHERE id = $1`, [sub.id]);
+    } else if (action === "cancel") {
+      if (status === "expired") return { conflict: true as const };
+      await q(`UPDATE billing_subscriptions SET status = 'cancelled', updated_at = now() WHERE id = $1`, [sub.id]);
+    } else {
+      if (status === "cancelled" || status === "expired") return { conflict: true as const };
+      let next = isoDateOnly(sub.next_billing_date);
+      if (status === "paused") {
+        // Pozastavená období se při obnovení neúčtují zpětně.
+        next = rollForwardNextBillingDate(next, Number(sub.period_months), Number(sub.billing_day), pragueToday());
+      }
+      await q(
+        `UPDATE billing_subscriptions SET status = 'active', next_billing_date = $2, updated_at = now() WHERE id = $1`,
+        [sub.id, next],
+      );
+    }
+    await audit(q, user, `pricing.subscription_${action}d`, "billing_subscription", String(sub.id), String(sub.client_id), {
+      fromStatus: status,
+      nextBillingDate: String(sub.next_billing_date).slice(0, 10),
+    });
+    const refreshed = await one<Record<string, unknown>>(
+      q,
+      `SELECT * FROM billing_subscriptions WHERE id = $1`,
+      [sub.id],
+    );
+    return { subscription: refreshed };
+  });
+  if (!result) return res.status(404).json({ error: "Plán nenalezen." });
+  if ("conflict" in result) return res.status(409).json({ error: "Akce není pro aktuální stav plánu povolena." });
+  res.json(result);
+});
+
+/* ------------------------------------------------------------------ */
+/* Rekonsiliace nákladů poskytovatele (fáze 2)                         */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/reconciliation", async (req, res) => {
+  const user = req.user!;
+  const dateParam = (name: string) =>
+    typeof req.query[name] === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query[name] as string)
+      ? (req.query[name] as string)
+      : null;
+  const from = dateParam("from");
+  const to = dateParam("to");
+  const provider = typeof req.query.provider === "string" && req.query.provider ? req.query.provider : null;
+  const clientId = typeof req.query.client_id === "string" && req.query.client_id ? req.query.client_id : null;
+  const assistantId = typeof req.query.assistant_id === "string" && req.query.assistant_id ? req.query.assistant_id : null;
+  const statusFilter = typeof req.query.status === "string" && req.query.status ? req.query.status : null;
+  const where = `
+    WHERE ($1::date IS NULL OR u.occurred_at >= $1::timestamptz)
+      AND ($2::date IS NULL OR u.occurred_at < ($2::date + 1))
+      AND ($3::text IS NULL OR pcr.provider = $3)
+      AND ($4::uuid IS NULL OR u.client_id = $4)
+      AND ($5::uuid IS NULL OR u.assistant_id = $5)
+      AND ($6::text IS NULL OR coalesce(pcr.status, 'estimated') = $6)`;
+  const params = [from, to, provider, clientId, assistantId, statusFilter];
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const totals = await one<Record<string, unknown>>(
+      q,
+      `SELECT count(*)::int AS events,
+              coalesce(sum(pcr.estimated_czk),0) AS estimated_czk,
+              coalesce(sum(pcr.actual_czk),0) AS actual_czk,
+              coalesce(sum(pcr.actual_czk - pcr.estimated_czk) FILTER (WHERE pcr.actual_czk IS NOT NULL AND pcr.estimated_czk IS NOT NULL),0) AS variance_czk,
+              count(*) FILTER (WHERE coalesce(pcr.status,'estimated') IN ('estimated','unconverted'))::int AS unreconciled,
+              count(*) FILTER (WHERE pcr.status = 'actual')::int AS actual_events,
+              count(*) FILTER (WHERE pcr.status = 'unconverted')::int AS unconverted_events,
+              count(*) FILTER (WHERE pcr.id IS NULL)::int AS without_record
+         FROM usage_events u
+         LEFT JOIN provider_cost_records pcr ON pcr.usage_event_id = u.id ${where}`,
+      params,
+    );
+    const byStatus = await q<Record<string, unknown>>(
+      `SELECT coalesce(pcr.status,'estimated') AS status, count(*)::int AS count,
+              coalesce(sum(pcr.estimated_czk),0) AS estimated_czk,
+              coalesce(sum(pcr.actual_czk),0) AS actual_czk
+         FROM usage_events u
+         LEFT JOIN provider_cost_records pcr ON pcr.usage_event_id = u.id ${where}
+        GROUP BY 1 ORDER BY 1`,
+      params,
+    );
+    const rows = await q<Record<string, unknown>>(
+      `SELECT pcr.id, pcr.usage_event_id, pcr.provider, pcr.status,
+              pcr.estimated_czk, pcr.actual_czk,
+              (pcr.actual_czk - pcr.estimated_czk) AS variance_czk,
+              pcr.external_ref AS provider_reference, pcr.fx_rate, pcr.updated_at,
+              u.occurred_at, u.external_id AS usage_external_id,
+              u.client_id, c.company_name, u.assistant_id, a.name AS assistant_name
+         FROM provider_cost_records pcr
+         JOIN usage_events u ON u.id = pcr.usage_event_id
+         LEFT JOIN clients c ON c.id = u.client_id
+         LEFT JOIN assistants a ON a.id = u.assistant_id
+        WHERE ($1::date IS NULL OR u.occurred_at >= $1::timestamptz)
+          AND ($2::date IS NULL OR u.occurred_at < ($2::date + 1))
+          AND ($3::text IS NULL OR pcr.provider = $3)
+          AND ($4::uuid IS NULL OR u.client_id = $4)
+          AND ($5::uuid IS NULL OR u.assistant_id = $5)
+          AND ($6::text IS NULL OR coalesce(pcr.status,'estimated') = $6)
+        ORDER BY u.occurred_at DESC, pcr.id DESC
+        LIMIT 100`,
+      params,
+    );
+    return { totals, byStatus, records: rows };
+  });
+  res.json(data);
+});
+
+/* ------------------------------------------------------------------ */
+/* Produkční připravenost (jen admin, bez tajných hodnot)             */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/readiness", async (req, res) => {
+  const user = req.user!;
+  // Každá sekce zvlášť ve vlastní tenant transakci: chyba jedné sekce
+  // nesmí otrávit ostatní (aborted transaction v PG).
+  const section = async <T>(fn: (q: QueryFn) => Promise<T>): Promise<T | { available: false }> => {
+    try {
+      return await withTenant(adminCtx(user), fn);
+    } catch {
+      return { available: false };
+    }
+  };
+  const migrations = await section(async (q) => {
+    // rboard_app do schema_migrations nevidí (záměrně); přesné verze
+    // patří deploy preflightu s auth rolí. Stav se odvodí z přítomnosti
+    // klíčových tabulek viditelných aplikační rolí.
+    const tables = await q<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public'
+          AND table_name IN ('cost_components','financial_ledger','billing_subscriptions','subscription_charges')`,
+    );
+    const present = tables.map((r) => r.table_name);
+    return {
+      applied: null,
+      pricingReady: present.includes("cost_components"),
+      commercialReady: present.includes("financial_ledger"),
+      billingReady: present.includes("billing_subscriptions") && present.includes("subscription_charges"),
+      tablesPresent: present,
+    };
+  });
+  const billing = await section(async (q) => {
+    const byStatus = await q<Record<string, unknown>>(
+      `SELECT status, count(*)::int AS count FROM billing_subscriptions GROUP BY status ORDER BY status`,
+    );
+    const charges = await q<Record<string, unknown>>(
+      `SELECT status, count(*)::int AS count, coalesce(sum(amount_czk),0) AS amount_czk
+         FROM subscription_charges GROUP BY status ORDER BY status`,
+    );
+    const nextDue = await one<{ next_billing_date: string | null }>(
+      q,
+      `SELECT min(next_billing_date)::text AS next_billing_date FROM billing_subscriptions WHERE status = 'active'`,
+    );
+    return { byStatus, charges, nextDue: nextDue?.next_billing_date ?? null };
+  });
+  const reconciliation = await section(async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT status, count(*)::int AS count FROM provider_cost_records GROUP BY status ORDER BY status`,
+    );
+    const voiceDefault = await one<{ id: string }>(
+      q,
+      `SELECT id FROM cost_components WHERE code = 'vapi-voice-default'`,
+    ).catch(() => null);
+    return { byStatus: rows, voiceDefaultComponent: Boolean(voiceDefault) };
+  });
+  res.json({
+    migrations,
+    billing,
+    reconciliation,
+    paymentGateway: { kind: process.env.RBOARD_PAYMENT_GATEWAY ?? "none", configured: (process.env.RBOARD_PAYMENT_GATEWAY ?? "none") !== "none" },
+    vapi: { configured: vapiConfigured() },
+    generatedAt: new Date().toISOString(),
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Ukončení běžícího hovoru (live call control, jen admin)             */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.post("/calls/:externalId/stop", async (req, res) => {
+  const parsed = z.object({ reason: z.string().trim().max(500).optional() }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný požadavek." });
+  const user = req.user!;
+  const result = await withTenant(adminCtx(user), async (q) => {
+    const call = await one<{ id: string; client_id: string; assistant_id: string | null; external_id: string }>(
+      q,
+      `SELECT id, client_id, assistant_id, external_id FROM calls WHERE external_id = $1`,
+      [req.params.externalId],
+    );
+    if (!call) return { status: 404 as const };
+    const assistant = call.assistant_id
+      ? await one<{ external_id: string | null }>(q, `SELECT external_id FROM assistants WHERE id = $1`, [call.assistant_id])
+      : null;
+    const stopped = await stopActiveCall({
+      callExternalId: call.external_id,
+      expectedAssistantExternalId: assistant?.external_id ?? null,
+    });
+    await audit(q, user, "pricing.call_stop_requested", "call", call.id, call.client_id, {
+      externalId: call.external_id,
+      reason: parsed.data.reason ?? "",
+      result: stopped,
+    });
+    if (!stopped.ok) {
+      const status = stopped.kind === "not_configured" ? 503 : stopped.kind === "not_active" || stopped.kind === "assistant_mismatch" ? 409 : 502;
+      return { status, error: stopped.message };
+    }
+    return { status: 200 as const, detail: stopped.detail };
+  });
+  if (result.status === 404) return res.status(404).json({ error: "Hovor nenalezen." });
+  if (result.status === 200) return res.json({ stopped: true, detail: result.detail });
+  return res.status(result.status).json({ error: result.error });
 });
 
 pricingAdminRouter.post("/clients/:clientId/subscription-charge", async (req, res) => {

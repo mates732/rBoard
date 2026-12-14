@@ -540,9 +540,10 @@ neexistuje – data přijdou jen tehdy, až je integrace doplní.
 - Vynucení běží pod advisory zámkem `commercial:<clientId>`
   na **vlastním `lockPool`** (`server/db.ts`) – zámek přes auth pool
   při souběhu pool vyčerpal (držitel potřeboval další spojení).
-- Jen post-call: probíhající/dokončený hovor nelze zastavit zpětně;
-  pre-call autorizace u Vapi není. `hybrid` allowance se dnes
-  vyhodnocuje jako sdílená (klientská) úroveň.
+- Post-call je základ; pre-call autorizace přes Vapi
+  `assistant-request` existuje (fáze 2, jen dynamické přiřazení
+  asistenta) a ukončení běžícího hovoru jde přes live call control.
+  Detaily v sekci Fáze 2 níže.
 - Portálový ledger (`GET /portal/commercial/ledger`) nikdy nevrací
   `provider_cost_*`. Migrace 033 rozšiřuje CHECK
   `financial_adjustments.kind` o `refund`.
@@ -550,3 +551,48 @@ neexistuje – data přijdou jen tehdy, až je integrace doplní.
   (`tests/commercial-enforcement.test.ts`), oba typechecky, build.
   Produkce (Dell/Vercel) nedotčena – nasazení 031+032+033 vyžaduje
   samostatnou autorizaci. Detaily: `docs/RBOARD_COMMERCIAL_ENFORCEMENT.md`.
+
+## Fáze 2 – produkční připravenost (migrace 034, větev feature/commercial-production-readiness)
+
+- Billing: `billing_subscriptions` + `subscription_charges`
+  (UNIQUE subscription+období, idempotency klíč
+  `billing:<klient>:<sub>:<období>:charge`). Scheduler běží
+  v existujícím workeru (drain 1×/min + úloha
+  `billing.generate_monthly`, `server/pricing/billing.ts`).
+  Ledger až při úspěšném předepsání; prepaid inkaso celé částky,
+  jinak stav `due` – **předpis není platba**. Platební adaptér je
+  zatím jen `none` (žádné vymyšlené API brány).
+- **Datumy z pg**: DATE sloupce vrací node-pg jako JS Date.
+  V billing/route kódu normalizovat přes `isoDateOnly`
+  (`server/pricing/billing.ts`), jinak `String(date)` =
+  „Sat Nov 14…“ a porovnání s textovým datem selže.
+- Hybrid řádně: `customer_agreements.hybrid_assistant_caps`
+  (jsonb `{dimenze:{assistantId:qty}}`), endpoint
+  `PATCH /agreements/:id/hybrid-caps`. Platí sdílený pool i strop;
+  přesah stropu se neúčtuje a pauzuje se jen daný asistent.
+  Bez stropů = dosavadní sdílené chování (zpětně kompatibilní).
+- Vapi call-time (oficiální docs.vapi.ai/server-url/events a
+  /calls/call-features): `assistant-request` má odpovědět do 7,5 s
+  `{assistantId}` nebo `{error}` (error se přehraje a hovor končí).
+  Implementace `server/pricing/call-authorization.ts` – jen čtení
+  + audit, fail-closed. Funguje jen u čísel s dynamickým
+  přiřazením asistenta (bez pevného assistantId) – jinak zprávu
+  Vapi nikdy nepošle. Ukončení běžícího hovoru: GET /call + POST
+  `monitor.controlUrl {"type":"end-call"}` (`stopActiveCall`),
+  jen jako admin endpoint – **není** to automatický mid-call cut-off.
+- Rekonsiliace: `GET /admin/pricing/reconciliation` (totals,
+  byStatus, records; provider sloupec je na
+  `provider_cost_records.provider`, reference `external_ref`).
+  Reconcile endpoint bere `usageEventId` v URL a tělo
+  `{actualAmount, actualCurrency, fxRate?}`.
+- Readiness endpoint (`/admin/pricing/readiness`): sekce zvlášť
+  v oddělených tenant transakcích – společná by po chybě
+  (schema_migrations je pro rboard_app nedostupná) otrávila zbytek.
+  Stav migrací se odvozuje z `information_schema.tables`.
+- Preflight: `scripts/commercial-preflight.sh` (jen čte; `--db`,
+  `--require 034`). Produkce ověřena read-only 2026-12-14:
+  migrace po 030, žádné pricing tabulky, čistá cesta pro 031–034.
+  Balíček kroků: `docs/RBOARD_PRODUCTION_PREFLIGHT.md`. Rollback
+  pod 031 kódem není bezpečný bez obnovy ze zálohy – neslibovat.
+- Testy fáze 2: `tests/production-readiness.test.ts` (34).
+  Produkce nedotčena; nasazení vyžaduje samostatnou autorizaci.
