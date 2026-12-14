@@ -616,3 +616,40 @@ neexistuje – data přijdou jen tehdy, až je integrace doplní.
   deployment autorizaci podle checklistu v
   `docs/RBOARD_PHASE3_INTEGRATION.md` §6 – doporučené pořadí:
   Dell přes `scripts/deploy.sh` → ověření → teprve pak push `main`.
+
+## Fáze 4 – nasazení Dell backendu (2026-12-14, hotovo)
+
+- Dell backend nasazen z lokálního `main` (`583cf50` + forward-fix
+  `4bd8778`); migrace 031–034 aplikovány při startu API (produkce
+  předtím na 030). Vercel/`origin/main` nedotčeny (stále `4350ade`).
+- **`scripts/deploy.sh` kontrola přes `https://$DOMAIN/healthz` v této
+  topologii nesedí** – doména bez portu míří na funnel `:443` → jinou
+  službu (5555) a vrací 502 i na zdravém starém image. Správná kontrola
+  je loopback `:8081` nebo funnel `:10000`. Skript proto nasazení
+  rollbackne; dokončení je ruční dle preflight §5 (build + recreate
+  api/worker + ověření přes `:8081`/`:10000`). Proxy se při recreate
+  api na chvíli ztratí upstream (DNS okno) a sám se vzpamatuje.
+- **Produkční nález a oprava (`4bd8778`):** u klienta s aktivní dohodou
+  a legacy rozpočtem se included minuty účtovaly legacy sazbou –
+  rozpočtový engine při efektivní ceně 0 padal na `client_budget_rates`
+  a komerční ledger účtoval legacy částku. Oprava: příznak
+  `commercialPriced` (jen s dohodou) – jednotková cena je vždy efektivní
+  komerční cena vč. 0; rozpočtový strop/pauza dál platí. Kryje regresní
+  test v `tests/production-readiness.test.ts`; celá sada 514/514.
+  Testy s `budgetCzk=0` bug neviděly (větev bez limitu).
+- Smoke na dedikovaném `TEST CLIENT VAPI` prošel po opravě (included
+  0 Kč, overage, prepaid, hard limit + 409 reaktivace, subscription
+  paid 1×, pauza/resume vč. vzdálené synchronizace, portál bez
+  provider nákladů, tenant izolace 403). Úklid: subscription zrušena,
+  dohoda expirována (SQL, jen test klient), tarify archived, zůstatek
+  test klienta vrácen na 0,00 přes adjustment debit. Zůstatek před
+  nasazením i po úklidu 0,00; reální klienti v DB nejsou (jen test).
+- `.env.test-client` obsahuje zastaralá ID test klienta (před rekreací
+  2026-12-14) – autoritativní je DB (`45445db1…`, asistent `7981eef6…`).
+  Heslo test uživatele bylo restaurováno z `.env.test-client` (hash).
+- `prod-smoke.py` proti `:10000`: 42/43 (jediný FAIL = HTTP→HTTPS
+  redirect sonda, ve Funnel topologii předexistující). Report:
+  `artifacts/deploy/smoke-20261214T201308Z.md`.
+- Stav: **DELL BACKEND DEPLOYED WITH RESTRICTIONS** – platební brána
+  `none` (charge `due`, ne `paid`, mimo prepaid), pre-call jen při
+  dynamickém přiřazení asistenta, Vercel frontend záměrně nenasažen.
