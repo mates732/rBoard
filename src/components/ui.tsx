@@ -25,6 +25,7 @@ import {
   Workflow,
   CalendarDays,
   Inbox,
+  Calculator,
 } from "lucide-react";
 import type { Me } from "../api";
 
@@ -45,6 +46,7 @@ const ADMIN_NAV: NavItem[] = [
   { to: "/admin/automatizace", label: "Automatizace", icon: Workflow },
   { to: "/admin/rezervace", label: "Rezervace", icon: CalendarDays },
   { to: "/admin/crm", label: "CRM fronta", icon: Inbox },
+  { to: "/admin/cenovy-engine", label: "Cenový engine", icon: Calculator },
 ];
 
 /**

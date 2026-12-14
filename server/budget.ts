@@ -207,6 +207,11 @@ export type UsageInput = {
   costCzk: number;
   dataOrigin?: "production" | "mock";
   metadata?: Record<string, unknown>;
+  /** Cenový engine (migrace 031): vazba na tarif/dohodu a snapshot pravidel. */
+  tariffId?: string | null;
+  agreementId?: string | null;
+  providerCostCzk?: number | null;
+  pricingSnapshot?: Record<string, unknown> | null;
 };
 
 /**
@@ -515,8 +520,8 @@ async function insertEvent(
   const rows = await q<{ id: string }>(
     `INSERT INTO usage_events (client_id, assistant_id, service, event_type, quantity, unit, occurred_at,
        external_id, unit_price_czk, cost_czk, amount_czk, budget_amount_czk, post_budget_amount_czk,
-       metadata, data_origin)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       metadata, data_origin, tariff_id, agreement_id, provider_cost_czk, pricing_snapshot)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
      ON CONFLICT (external_id) DO NOTHING
      RETURNING id`,
     [
@@ -535,6 +540,10 @@ async function insertEvent(
       split.postBudgetAmount,
       JSON.stringify(split.metadata),
       input.dataOrigin ?? "production",
+      input.tariffId ?? null,
+      input.agreementId ?? null,
+      input.providerCostCzk ?? null,
+      input.pricingSnapshot ? JSON.stringify(input.pricingSnapshot) : null,
     ],
   );
   return rows[0]?.id ?? null;

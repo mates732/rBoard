@@ -30,6 +30,14 @@ import { authPool, one, type QueryFn, type TenantContext } from "./db";
 import { recordBillableUsage } from "./budget";
 import { postBudgetRateFor } from "./budget-config";
 import { log } from "./logger";
+import {
+  convertAmountToCzkCents,
+  estimateAssistantVariableCost,
+  resolveActiveAgreement,
+  tariffLinesForAgreement,
+} from "./pricing/service";
+import { extractActualCost } from "./pricing/provider-cost";
+import { decToString, fromCents as decFromCents } from "./pricing/decimal";
 
 /** Zpráva, jak ji posílá Vapi. Všechna pole jsou volitelná – payload je cizí. */
 export type VapiMessage = Record<string, unknown> & {
@@ -414,21 +422,257 @@ async function recordCallUsage(
   const endedAt = isoOrNull(message.endedAt) ?? isoOrNull(call.endedAt);
   const duration = durationFrom(startedAt, endedAt, numOrNull(call.durationSeconds));
   if (!duration || duration <= 0) return;
-  const unitPriceCzk = await postBudgetRateFor(poolQuery, assistant.client_id, "vapi");
-  await recordBillableUsage(SYSTEM_CTX, {
+  const occurredAt = endedAt ?? startedAt ?? new Date().toISOString();
+  let unitPriceCzk = await postBudgetRateFor(poolQuery, assistant.client_id, "vapi");
+
+  // Cenový engine (migrace 031): dohoda + odhad nákladů + snapshot pravidel
+  // platných v okamžiku události. Když migrace ještě není nasazená (nebo
+  // lookup selže), pokračujeme legacy sazbou – ingest nesmí spadnout na
+  // chybějící cenové tabulce a hovor se musí zúčtovat jako dosud.
+  let pricing: CallPricing | null = null;
+  try {
+    pricing = await resolveCallPricing(message, assistant, duration, occurredAt);
+    if (pricing.unitPriceCzk !== null) unitPriceCzk = pricing.unitPriceCzk;
+  } catch (error) {
+    log.warn("[vapi] cenový engine nedostupný, účtuje se legacy sazba", {
+      callId: callExternalId,
+      error: error instanceof Error ? error.message.slice(0, 200) : "neznámá chyba",
+    });
+    pricing = null;
+  }
+
+  const outcome = await recordBillableUsage(SYSTEM_CTX, {
     clientId: assistant.client_id,
     assistantId: assistant.id,
     service: "vapi",
     eventType: "voice_minutes",
     quantity: duration / 60,
     unit: "minute",
-    occurredAt: endedAt ?? startedAt ?? new Date().toISOString(),
+    occurredAt,
     externalId: `vapi:call:${callExternalId}`,
     unitPriceCzk,
     costCzk: 0,
     dataOrigin: "production",
     metadata: { source: "vapi-webhook", callExternalId },
+    tariffId: pricing?.tariffId ?? null,
+    agreementId: pricing?.agreementId ?? null,
+    providerCostCzk: pricing?.providerCostCzk ?? null,
+    pricingSnapshot: pricing?.snapshot ?? null,
   });
+
+  if (outcome.eventId && pricing) {
+    try {
+      await recordProviderCost(outcome.eventId, callExternalId, pricing, message, occurredAt);
+    } catch (error) {
+      log.warn("[vapi] záznam skutečných nákladů poskytovatele se nezapsal", {
+        callId: callExternalId,
+        error: error instanceof Error ? error.message.slice(0, 200) : "neznámá chyba",
+      });
+    }
+  }
+}
+
+type CallPricing = {
+  unitPriceCzk: number | null;
+  tariffId: string | null;
+  agreementId: string | null;
+  providerCostCzk: number | null;
+  estimateCzkCents: number | null;
+  snapshot: Record<string, unknown>;
+};
+
+function pragueDateAndPeriod(occurredAt: string): { date: string; period: string } {
+  const date = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Prague",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(occurredAt));
+  return { date, period: date.slice(0, 7) };
+}
+
+/**
+ * Vyřeší cenu jednoho hovoru: aktivní dohoda klienta k datu události,
+ * řádek tarifu pro hlas, spotřebu v rámci included allowance a odhad
+ * variabilních nákladů podle nákladového profilu asistenta.
+ * Cena nad limit se aplikuje jen na část množství nad allowance
+ * (spotřebu před touto událostí bereme z usage_events tohoto období).
+ * Bez dohody nebo bez hlasového řádku vrací `unitPriceCzk: null` –
+ * volající pak použije legacy rozpočtovou sazbu, ale odhad nákladů
+ * a snapshot se i tak uloží.
+ */
+async function resolveCallPricing(
+  _message: VapiMessage,
+  assistant: AssistantRow,
+  durationSeconds: number,
+  occurredAt: string,
+): Promise<CallPricing> {
+  const { date, period } = pragueDateAndPeriod(occurredAt);
+  const quantityMinutes = durationSeconds / 60;
+  const estimate = await estimateAssistantVariableCost(
+    poolQuery,
+    assistant.id,
+    { minute: String(quantityMinutes), second: String(durationSeconds), call: "1" },
+    date,
+  );
+  const snapshot: Record<string, unknown> = {
+    source: "vapi-webhook",
+    eventType: "voice_minutes",
+    unit: "minute",
+    quantityMinutes,
+    durationSeconds,
+    onDate: date,
+    estimate: {
+      profileId: estimate.profileId,
+      profileVersion: estimate.profileVersion,
+      totalCzkCents: estimate.totalCzkCents,
+      lines: estimate.lines,
+      errors: estimate.errors,
+    },
+  };
+  const base: CallPricing = {
+    unitPriceCzk: null,
+    tariffId: null,
+    agreementId: null,
+    providerCostCzk: estimate.profileId ? estimate.totalCzkCents / 100 : null,
+    estimateCzkCents: estimate.profileId ? estimate.totalCzkCents : null,
+    snapshot,
+  };
+
+  const agreement = await resolveActiveAgreement(poolQuery, assistant.client_id, date);
+  if (!agreement) {
+    snapshot.pricingModel = "legacy";
+    snapshot.reason = "no_active_agreement";
+    return base;
+  }
+
+  const { tariff, lines, fromSnapshot } = await tariffLinesForAgreement(poolQuery, agreement);
+  const line = lines.find((l) =>
+    ["voice_minutes", "vapi", "voice"].includes(String(l.dimension)),
+  );
+  const overrides = (agreement.overrides ?? {}) as Record<string, Record<string, unknown>>;
+  const override = line
+    ? (overrides[String(line.dimension)] ?? overrides.voice_minutes ?? {})
+    : (overrides.voice_minutes ?? {});
+  const includedQuantity = Number(override.included_quantity ?? line?.included_quantity ?? 0);
+  const discountPercent = Number(agreement.discount_percent ?? 0);
+
+  snapshot.pricingModel = line ? "agreement" : "agreement_no_voice_line";
+  snapshot.agreement = {
+    id: agreement.id,
+    tariffId: agreement.tariff_id,
+    tariffVersion: agreement.tariff_version,
+    discountPercent,
+    fromTariffSnapshot: fromSnapshot,
+  };
+  snapshot.tariff = tariff;
+  snapshot.tariffLine = line ?? null;
+  snapshot.includedQuantity = includedQuantity;
+
+  base.tariffId = agreement.tariff_id;
+  base.agreementId = agreement.id;
+  if (!line) return base;
+
+  const usedRow = await one<{ quantity: string }>(
+    poolQuery,
+    `SELECT coalesce(sum(quantity),0)::text AS quantity FROM usage_events
+      WHERE client_id = $1 AND budget_period = $2 AND service = 'vapi' AND unit = 'minute'`,
+    [assistant.client_id, period],
+  );
+  const usedBefore = Number(usedRow?.quantity ?? 0);
+  const billableQuantity = Math.max(
+    0,
+    usedBefore + quantityMinutes - Math.max(usedBefore, includedQuantity),
+  );
+  snapshot.usedBeforeInPeriod = usedBefore;
+  snapshot.billableQuantity = billableQuantity;
+  snapshot.period = period;
+
+  if (billableQuantity <= 0) {
+    base.unitPriceCzk = 0;
+    return base;
+  }
+
+  const overageNative = Number(override.unit_price ?? line.overage_unit_price ?? 0);
+  const currency = String(override.currency ?? line.currency ?? tariff?.currency ?? "CZK");
+  snapshot.overageUnitPriceNative = overageNative;
+  snapshot.overageCurrency = currency;
+  const converted = await convertAmountToCzkCents(poolQuery, overageNative, currency, date);
+  if (!converted) {
+    snapshot.pricingErrors = [...(estimate.errors ?? []), `missing_fx:${currency}->CZK`];
+    return base;
+  }
+  const discountedCentsPerUnit = Math.round((converted.cents * (100 - discountPercent)) / 100);
+  // Tržba události je jen nadlimitní množství × cena. `recordBillableUsage`
+  // ale účtuje cenu za celé množství, proto předáváme efektivní jednotkovou
+  // cenu = tržba události / celkové množství. U hovoru, který allowance
+  // jen zčásti překročí, tak část v paušálu zůstane zdarma a zaplatí se
+  // jen přesah – ne celých 60 minut overage sazbou.
+  const revenueCents = Math.round(billableQuantity * discountedCentsPerUnit);
+  snapshot.unitPriceCzkCents = discountedCentsPerUnit;
+  snapshot.revenueCzkCents = revenueCents;
+  snapshot.effectiveUnitPriceCzk =
+    quantityMinutes > 0 ? revenueCents / 100 / quantityMinutes : 0;
+  base.unitPriceCzk = snapshot.effectiveUnitPriceCzk as number;
+  return base;
+}
+
+/**
+ * Uloží odhad a (pokud ho Vapi v end-of-call-report poslalo) skutečný
+ * náklad. Rekonsiliace nikdy nepřepočítává účtovanou tržbu – mění jen
+ * interní nákladový záznam. Idempotentní přes UNIQUE(usage_event_id).
+ */
+async function recordProviderCost(
+  usageEventId: string,
+  callExternalId: string,
+  pricing: CallPricing,
+  message: VapiMessage,
+  occurredAt: string,
+): Promise<void> {
+  const { date } = pragueDateAndPeriod(occurredAt);
+  const actual = extractActualCost("vapi", message as Record<string, unknown>);
+  let actualCzk: string | null = null;
+  let fxRate: string | null = null;
+  let status = pricing.estimateCzkCents !== null ? "estimated" : "unconverted";
+  if (actual) {
+    const converted = await convertAmountToCzkCents(poolQuery, actual.amount, actual.currency, date);
+    if (converted) {
+      actualCzk = decToString(decFromCents(converted.cents));
+      fxRate = converted.rate;
+      status = "actual";
+    }
+  }
+  const estimatedCzk =
+    pricing.estimateCzkCents !== null ? decToString(decFromCents(pricing.estimateCzkCents)) : null;
+
+  await poolQuery(
+    `INSERT INTO provider_cost_records
+       (usage_event_id, provider, external_ref, estimated_czk, actual_amount, actual_currency,
+        actual_czk, fx_rate, fx_base, fx_quote, status, source, snapshot)
+     VALUES ($1,'vapi',$2,$3,$4,$5,$6,$7,$8,'CZK',$9,'webhook',$10)
+     ON CONFLICT (usage_event_id) DO UPDATE SET
+       provider = EXCLUDED.provider,
+       estimated_czk = COALESCE(EXCLUDED.estimated_czk, provider_cost_records.estimated_czk),
+       actual_amount = COALESCE(EXCLUDED.actual_amount, provider_cost_records.actual_amount),
+       actual_currency = COALESCE(EXCLUDED.actual_currency, provider_cost_records.actual_currency),
+       actual_czk = COALESCE(EXCLUDED.actual_czk, provider_cost_records.actual_czk),
+       fx_rate = COALESCE(EXCLUDED.fx_rate, provider_cost_records.fx_rate),
+       status = EXCLUDED.status,
+       snapshot = provider_cost_records.snapshot || EXCLUDED.snapshot,
+       updated_at = now()`,
+    [
+      usageEventId,
+      callExternalId,
+      estimatedCzk,
+      actual?.amount ?? null,
+      actual?.currency ?? null,
+      actualCzk,
+      fxRate,
+      actual?.currency ?? null,
+      status,
+      JSON.stringify(pricing.snapshot),
+    ],
+  );
 }
 
 /**

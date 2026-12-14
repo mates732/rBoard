@@ -36,6 +36,7 @@ async function createServer(): Promise<TestServer> {
     "../server/routes/portal-scheduling"
   );
   const { webhookRouter } = await import("../server/routes/webhooks");
+  const { pricingAdminRouter, pricingPortalRouter } = await import("../server/routes/pricing");
   const { loadSessionUser, sessionToken } = await import("../server/auth");
 
   const app = express();
@@ -55,6 +56,8 @@ async function createServer(): Promise<TestServer> {
   app.use("/api/admin/crm", crmRouter);
   app.use("/api/portal/appointments", portalAppointmentsRouter);
   app.use("/api/portal/handoffs", portalHandoffsRouter);
+  app.use("/api/admin/pricing", pricingAdminRouter);
+  app.use("/api/portal/commercial", pricingPortalRouter);
   app.use("/api/portal", portalRouter);
   // Webhook router potřebuje raw body pro ověření podpisu.
   app.use((req, _res, next) => {

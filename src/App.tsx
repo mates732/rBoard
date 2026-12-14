@@ -14,6 +14,7 @@ import {
   AdminUsage,
 } from "./pages/admin";
 import { AdminPricing } from "./pages/pricing";
+import { AdminPricingEngine } from "./pages/admin-pricing";
 import { AdminSms } from "./pages/admin-sms";
 import { AdminWhatsapp } from "./pages/admin-whatsapp";
 import { AdminOutbound } from "./pages/admin-outbound";
@@ -99,6 +100,7 @@ function AppRoutes() {
             <Route path="/admin/automatizace" element={<AdminAutomations />} />
             <Route path="/admin/rezervace" element={<AdminAppointments />} />
             <Route path="/admin/crm" element={<AdminCrm />} />
+            <Route path="/admin/cenovy-engine" element={<AdminPricingEngine />} />
             <Route path="/portal/*" element={<Navigate to="/admin" replace />} />
           </>
         ) : (

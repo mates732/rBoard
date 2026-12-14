@@ -15,6 +15,7 @@ import { portalAppointmentsRouter, portalHandoffsRouter } from "./routes/portal-
 import { startAutomationTicker } from "./automations/ticker";
 import { demoAccountsRouter, authRouter } from "./routes/auth";
 import { portalRouter } from "./routes/portal";
+import { pricingAdminRouter, pricingPortalRouter } from "./routes/pricing";
 import { webhookRouter } from "./routes/webhooks";
 import { seed } from "./seed";
 import { createJsonErrorHandler } from "./http-errors";
@@ -168,11 +169,13 @@ app.use("/api", async (req, _res, next) => {
 app.use("/api/auth", authRouter);
 app.use("/api", demoAccountsRouter);
 app.use("/api/admin/automations", automationsRouter);
+app.use("/api/admin/pricing", pricingAdminRouter);
 app.use("/api/admin/appointments", appointmentsRouter);
 app.use("/api/admin/crm", crmRouter);
 app.use("/api/admin", adminRouter);
 app.use("/api/portal/appointments", portalAppointmentsRouter);
 app.use("/api/portal/handoffs", portalHandoffsRouter);
+app.use("/api/portal/commercial", pricingPortalRouter);
 app.use("/api/portal", portalRouter);
 // Webhook poskytovatele: ověřuje se podpisem, ne session. Mountuje se až po
 // session middleware, ale ten pro tuto cestu jen zjistí (neexistující)

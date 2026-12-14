@@ -499,3 +499,27 @@ neexistuje – data přijdou jen tehdy, až je integrace doplní.
 - `docker-compose.yml`: proxy má healthcheck přes interní `:8080/healthz`,
   db `stop_grace_period: 60s`, api/worker/proxy `no-new-privileges`.
 - Smoke test musí posílat `occurred_at` s `Z`, ne `+00:00` (z.iso.datetime).
+
+## Cenový engine (migrace 031, větev feature/pricing-engine)
+
+- Tržba zákazníka: aktivní dohoda (`customer_agreements`, váže
+  `tariff_version`) → řádky tarifu z verze snapshotu; bez dohody legacy
+  rozpočtová sazba. Náklad je interní a tržbu nikdy nepřepočítává.
+- Ingest hovoru (`server/vapi-ingest.ts`) ukládá do `usage_events`
+  `tariff_id`/`agreement_id`/`provider_cost_czk` (odhad)/`pricing_snapshot`
+  a skutečnou cenu do `provider_cost_records`. Při chybějící migraci 031
+  degraduje na legacy účtování s varováním v logu – webhook nesmí
+  spadnout na cenových tabulkách.
+- Included allowance: zaplacen je jen přesah nad included množství
+  (`billable = max(0, použito_před + qty − max(použito_před, included))`);
+  ingest proto předává efektivní jednotkovou cenu `tržba/qty`.
+- Chybějící FX kurz je chyba ve snapshotu (`missing_fx:...`), nikdy
+  tichý odhad. Peníze v kalkulačce počítá BigInt škála 1e8
+  (`server/pricing/decimal.ts`), ne float.
+- Portál `/api/portal/commercial` vrací jen komerční DTO (tarif, cena,
+  spotřeba) – žádné náklady, marže ani komponenty. Klient se bere
+  ze session, nikdy z query/body.
+- Stav: vývojová větev, testy 453/453 (`docs/RBOARD_FINANCIAL_TEST_RESULTS.md`).
+  Produkční migrace 031 na Dellu zatím neběžela – nasazení vyžaduje
+  samostatnou autorizaci. Detaily: `docs/RBOARD_PRICING_ENGINE.md`
+  a navazující dokumenty o nákladech, tarifech, kalkulačce a poskytovatelích.

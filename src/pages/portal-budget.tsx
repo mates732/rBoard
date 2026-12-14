@@ -44,6 +44,102 @@ function periodLabel(period: string) {
  * session. Všechna čísla jsou tedy jeho vlastní. Stránka záměrně nemá žádný
  * ovládací prvek pro změnu rozpočtu ani sazeb – to je práce administrátora.
  */
+type CommercialResponse = {
+  agreement: {
+    tariffName: string;
+    commercialModel: string;
+    tariffVersion: number;
+    monthlyFeeCzk: number;
+    currency: string;
+    status: string;
+  } | null;
+  lines: {
+    dimension: string;
+    unit: string;
+    includedQuantity: number;
+    usedQuantity: number;
+    remainingQuantity: number;
+    overageUnitPrice: number;
+    currency: string;
+  }[];
+  prepaidBalanceCzk: number;
+};
+
+const DIMENSION_LABELS: Record<string, string> = {
+  voice_minutes: "Hovory",
+  sms: "SMS",
+  whatsapp_messages: "WhatsApp zprávy",
+  whatsapp: "WhatsApp zprávy",
+  email: "E-maily",
+};
+
+function CommercialSection() {
+  const { data, loading, error } = useApi<CommercialResponse>("/portal/commercial");
+  if (loading) return null;
+  if (error || !data) {
+    return (
+      <Card title="Váš tarif">
+        <Empty>Komerční přehled se momentálně nepodařilo načíst. Rozpočet výše zůstává platný.</Empty>
+      </Card>
+    );
+  }
+  if (!data.agreement) {
+    return (
+      <Card title="Váš tarif">
+        <Empty>Váš účet zatím nemá aktivní tarif. Platí sazby rozpočtu uvedené níže.</Empty>
+      </Card>
+    );
+  }
+  const agreement = data.agreement;
+  return (
+    <Card
+      title="Váš tarif"
+      subtitle={`${agreement.tariffName} · váš měsíční poplatek ${czk2(agreement.monthlyFeeCzk)} ${agreement.currency}`}
+    >
+      {data.lines.length === 0 ? (
+        <Empty>Tarif neobsahuje žádné měřené položky.</Empty>
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Položka</th>
+                <th className="num">V ceně</th>
+                <th className="num">Využito</th>
+                <th className="num">Zbývá</th>
+                <th className="num">Nad limit</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.lines.map((line) => (
+                <tr key={line.dimension}>
+                  <td>
+                    {DIMENSION_LABELS[line.dimension] ?? line.dimension}
+                    <div className="cell-sub">za {line.unit}</div>
+                  </td>
+                  <td className="num">{num(line.includedQuantity, 1)}</td>
+                  <td className="num">{num(line.usedQuantity, 1)}</td>
+                  <td className="num">{num(line.remainingQuantity, 1)}</td>
+                  <td className="num">
+                    {line.overageUnitPrice > 0
+                      ? `${czk2(line.overageUnitPrice)} ${line.currency}`
+                      : "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {data.prepaidBalanceCzk > 0 && (
+        <p className="cell-sub" style={{ marginTop: 8 }}>
+         Předplacený zůstatek: {czk2(data.prepaidBalanceCzk)}
+        </p>
+      )}
+    </Card>
+  );
+}
+
 export function PortalBudget() {
   const { data, loading, error, reload } = useApi<ClientBudgetResponse>("/portal/budget");
 
@@ -178,6 +274,8 @@ export function PortalBudget() {
                 : "Po vyčerpání rozpočtu se asistent automaticky pozastaví."}
         </p>
       </Card>
+
+      <CommercialSection />
 
       {/* --------------------------- nad rozpočet ---------------------------- */}
       <div className="grid grid-main">

@@ -1,0 +1,1171 @@
+/**
+ * Admin API cenového enginu (`/api/admin/pricing/*`) + klientský komerční
+ * pohled (`/api/portal/commercial`).
+ *
+ * Bezpečnost:
+ *   * admin router je celý za `requireAdmin` – komponenty, profily, FX,
+ *     tarify, dohody, scénáře, náklady poskytovatele a úpravy jsou
+ *     interní finanční data.
+ *   * portálový endpoint běží za `requireClient`, bere klienta výhradně
+ *     ze session a vrací jen komerční DTO (tarif, poplatky, spotřeba) –
+ *     nikdy náklady, marže ani konfiguraci poskytovatele.
+ *   * každá mutace píše auditní záznam; verze entit se snaží service vrstva.
+ */
+
+import { Router } from "express";
+import { z } from "zod";
+import { one, withTenant, type QueryFn } from "../db";
+import { requireAdmin, requireClient, type SessionUser } from "../auth";
+import { budgetProfile } from "../budget";
+import { fromCents, toCents } from "../money";
+import { dec, decToNumber, decToString, fromCents as decFromCents } from "../pricing/decimal";
+import {
+  breakEvenUnits,
+  calculateProfile,
+  calculateTariffRevenue,
+  costPlusPriceCents,
+  marginPercentFromPrice,
+  markupPercentFromPrice,
+  targetMarginPriceCents,
+  type CalcComponent,
+  type CalcLineInput,
+} from "../pricing/calculate";
+import {
+  componentDto,
+  convertAmountToCzkCents,
+  createAgreementTx,
+  createComponent,
+  createProviderProfile,
+  createTariff,
+  duplicateComponent,
+  estimateAssistantVariableCost,
+  fxRowsForDate,
+  getAssistantProfile,
+  getComponent,
+  getTariffWithLines,
+  listComponents,
+  listProviderProfiles,
+  latestFxRate,
+  resolveActiveAgreement,
+  saveAssistantProfile,
+  setProviderProfileComponents,
+  tariffLinesForAgreement,
+  updateComponent,
+  updateTariff,
+} from "../pricing/service";
+
+const adminCtx = (user: SessionUser) => ({ userId: user.id, role: "admin" as const, clientId: null });
+
+async function audit(
+  q: QueryFn,
+  user: SessionUser,
+  action: string,
+  entityType: string,
+  entityId: string | null,
+  clientId: string | null,
+  changes: Record<string, unknown>,
+) {
+  await q(
+    `INSERT INTO audit_log (actor_user_id, actor_email, action, entity_type, entity_id, client_id, changes)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [user.id, user.email, action, entityType, entityId, clientId, JSON.stringify(changes)],
+  );
+}
+
+const moneyInput = z.union([z.number().nonnegative(), z.string().regex(/^\d+(\.\d+)?$/)]);
+
+export const pricingAdminRouter = Router();
+pricingAdminRouter.use(requireAdmin);
+
+/* ------------------------------------------------------------------ */
+/* Komponenty                                                          */
+/* ------------------------------------------------------------------ */
+
+const componentSchema = z.object({
+  code: z.string().trim().min(1).max(80),
+  name: z.string().trim().min(1).max(200),
+  provider: z.string().trim().max(120).optional(),
+  category: z.string().trim().max(120).optional(),
+  description: z.string().max(2000).optional(),
+  currency: z.enum(["CZK", "USD", "EUR"]).optional(),
+  pricingUnit: z.string().trim().min(1).max(60),
+  unitCost: moneyInput.optional(),
+  fixedCost: moneyInput.optional(),
+  fixedInterval: z.enum(["month", "year", "day", "one_time", "none"]).optional(),
+  minCharge: moneyInput.optional(),
+  minMonthlyCommitment: moneyInput.optional(),
+  externalRef: z.string().trim().max(200).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  status: z.enum(["active", "inactive", "archived"]).optional(),
+  effectiveFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+pricingAdminRouter.get("/components", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await listComponents(q, {
+      status: typeof req.query.status === "string" && req.query.status !== "all" ? req.query.status : undefined,
+      query: typeof req.query.q === "string" && req.query.q ? req.query.q : undefined,
+    });
+    return rows.map(componentDto);
+  });
+  res.json({ components: data });
+});
+
+pricingAdminRouter.post("/components", async (req, res) => {
+  const parsed = componentSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatná komponenta.", detail: parsed.error.issues[0]?.message });
+  const user = req.user!;
+  try {
+    const created = await withTenant(adminCtx(user), async (q) => {
+      const row = await createComponent(q, user.id, parsed.data);
+      await audit(q, user, "pricing.component_created", "cost_component", row.id, null, { code: row.code });
+      return row;
+    });
+    res.status(201).json({ component: componentDto(created) });
+  } catch (error) {
+    res.status(409).json({ error: "Komponentu se nepodařilo vytvořit (pravděpodobně duplicitní kód).", detail: String(error).slice(0, 200) });
+  }
+});
+
+pricingAdminRouter.patch("/components/:id", async (req, res) => {
+  const parsed = componentSchema.partial().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatná úprava komponenty." });
+  const user = req.user!;
+  const updated = await withTenant(adminCtx(user), async (q) => {
+    const row = await updateComponent(q, user.id, req.params.id, parsed.data);
+    if (row) await audit(q, user, "pricing.component_updated", "cost_component", row.id, null, { version: row.version });
+    return row;
+  });
+  if (!updated) return res.status(404).json({ error: "Komponenta nenalezena." });
+  res.json({ component: componentDto(updated) });
+});
+
+pricingAdminRouter.post("/components/:id/duplicate", async (req, res) => {
+  const user = req.user!;
+  const copy = await withTenant(adminCtx(user), async (q) => {
+    const row = await duplicateComponent(q, user.id, req.params.id);
+    if (row) await audit(q, user, "pricing.component_duplicated", "cost_component", row.id, null, { from: req.params.id });
+    return row;
+  });
+  if (!copy) return res.status(404).json({ error: "Komponenta nenalezena." });
+  res.status(201).json({ component: componentDto(copy) });
+});
+
+pricingAdminRouter.post("/components/:id/archive", async (req, res) => {
+  const user = req.user!;
+  const updated = await withTenant(adminCtx(user), async (q) => {
+    const row = await updateComponent(q, user.id, req.params.id, { status: "archived" });
+    if (row) await audit(q, user, "pricing.component_archived", "cost_component", row.id, null, {});
+    return row;
+  });
+  if (!updated) return res.status(404).json({ error: "Komponenta nenalezena." });
+  res.json({ component: componentDto(updated) });
+});
+
+/* ------------------------------------------------------------------ */
+/* FX kurzy                                                            */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/fx-rates", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT id, base_currency, quote_currency, rate, source, effective_from, note, created_at
+         FROM fx_rates ORDER BY base_currency, quote_currency, effective_from DESC LIMIT 200`,
+    );
+    return rows.map((r) => ({ ...r, rate: Number(r.rate) }));
+  });
+  res.json({ rates: data });
+});
+
+const fxSchema = z.object({
+  baseCurrency: z.enum(["CZK", "USD", "EUR"]),
+  quoteCurrency: z.enum(["CZK", "USD", "EUR"]),
+  rate: z.union([z.number().positive(), z.string().regex(/^\d+(\.\d+)?$/)]),
+  source: z.string().trim().max(80).optional(),
+  effectiveFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  note: z.string().max(500).optional(),
+});
+
+pricingAdminRouter.post("/fx-rates", async (req, res) => {
+  const parsed = fxSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný kurz." });
+  if (parsed.data.baseCurrency === parsed.data.quoteCurrency) {
+    return res.status(400).json({ error: "Základní a cílová měna musí být různé." });
+  }
+  const user = req.user!;
+  try {
+    const row = await withTenant(adminCtx(user), async (q) => {
+      const rows = await q<Record<string, unknown>>(
+        `INSERT INTO fx_rates (base_currency, quote_currency, rate, source, effective_from, note, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, base_currency, quote_currency, rate, source, effective_from, note`,
+        [
+          parsed.data.baseCurrency,
+          parsed.data.quoteCurrency,
+          String(parsed.data.rate),
+          parsed.data.source ?? "manual",
+          parsed.data.effectiveFrom,
+          parsed.data.note ?? "",
+          user.id,
+        ],
+      );
+      await audit(q, user, "pricing.fx_created", "fx_rate", String(rows[0].id), null, {
+        pair: `${parsed.data.baseCurrency}/${parsed.data.quoteCurrency}`,
+        rate: String(parsed.data.rate),
+      });
+      return rows[0];
+    });
+    res.status(201).json({ rate: { ...row, rate: Number(row.rate) } });
+  } catch {
+    res.status(409).json({ error: "Kurz pro toto datum už existuje." });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Provider profily                                                    */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/provider-profiles", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), (q) => listProviderProfiles(q));
+  res.json({ profiles: data });
+});
+
+pricingAdminRouter.post("/provider-profiles", async (req, res) => {
+  const parsed = z
+    .object({
+      provider: z.string().trim().min(1).max(120),
+      name: z.string().trim().min(1).max(200),
+      description: z.string().max(2000).optional(),
+      currency: z.enum(["CZK", "USD", "EUR"]).optional(),
+      componentIds: z.array(z.string().uuid()).optional(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný provider profil." });
+  const user = req.user!;
+  try {
+    const created = await withTenant(adminCtx(user), async (q) => {
+      const profile = await createProviderProfile(q, user.id, parsed.data);
+      if (parsed.data.componentIds) {
+        await setProviderProfileComponents(q, String(profile.id), parsed.data.componentIds);
+      }
+      await audit(q, user, "pricing.provider_profile_created", "provider_profile", String(profile.id), null, {
+        provider: parsed.data.provider,
+      });
+      return profile;
+    });
+    res.status(201).json({ profile: created });
+  } catch {
+    res.status(409).json({ error: "Profil pro tohoto poskytovatele už existuje." });
+  }
+});
+
+pricingAdminRouter.put("/provider-profiles/:id/components", async (req, res) => {
+  const parsed = z.object({ componentIds: z.array(z.string().uuid()) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný seznam komponent." });
+  const user = req.user!;
+  await withTenant(adminCtx(user), async (q) => {
+    await setProviderProfileComponents(q, req.params.id, parsed.data.componentIds);
+    await audit(q, user, "pricing.provider_profile_components", "provider_profile", req.params.id, null, {
+      count: parsed.data.componentIds.length,
+    });
+  });
+  res.json({ ok: true });
+});
+
+/* ------------------------------------------------------------------ */
+/* Nákladové profily asistentů                                          */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/assistant-profiles", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT p.id, p.assistant_id, a.name AS assistant_name, c.company_name AS client_name,
+              p.allocation_method, p.status, p.version,
+              (SELECT count(*)::int FROM assistant_cost_profile_lines l WHERE l.profile_id = p.id AND l.enabled) AS line_count
+         FROM assistant_cost_profiles p
+         JOIN assistants a ON a.id = p.assistant_id
+         JOIN clients c ON c.id = a.client_id
+        ORDER BY c.company_name, a.name`,
+    );
+    return rows;
+  });
+  res.json({ profiles: data });
+});
+
+pricingAdminRouter.get("/assistant-profiles/:assistantId", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), (q) => getAssistantProfile(q, req.params.assistantId));
+  if (!data) return res.status(404).json({ error: "Asistent nemá nákladový profil." });
+  res.json({ profile: data.profile, lines: data.lines });
+});
+
+const assistantProfileSchema = z.object({
+  allocationMethod: z
+    .enum(["none", "equal_per_customer", "equal_per_assistant", "per_minute", "per_event", "percentage", "revenue_weighted", "manual"])
+    .optional(),
+  allocationPercent: moneyInput.nullable().optional(),
+  status: z.enum(["draft", "active", "archived"]).optional(),
+  lines: z
+    .array(
+      z.object({
+        componentId: z.string().uuid(),
+        enabled: z.boolean().optional(),
+        conditionDimension: z.string().trim().max(80).optional(),
+        quantityAssumption: moneyInput.nullable().optional(),
+        notes: z.string().max(500).optional(),
+      }),
+    )
+    .min(1),
+});
+
+pricingAdminRouter.put("/assistant-profiles/:assistantId", async (req, res) => {
+  const parsed = assistantProfileSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný nákladový profil.", detail: parsed.error.issues[0]?.message });
+  const user = req.user!;
+  try {
+    const saved = await withTenant(adminCtx(user), async (q) => {
+      const result = await saveAssistantProfile(q, user.id, req.params.assistantId, parsed.data);
+      await audit(q, user, "pricing.assistant_profile_saved", "assistant_cost_profile", result?.profile.id ?? null, null, {
+        assistantId: req.params.assistantId,
+        version: result?.profile.version,
+      });
+      return result;
+    });
+    res.json({ profile: saved?.profile, lines: saved?.lines ?? [] });
+  } catch (error) {
+    res.status(400).json({ error: "Profil se nepodařilo uložit.", detail: String(error).slice(0, 200) });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Kalkulačka a scénáře                                                */
+/* ------------------------------------------------------------------ */
+
+const calculatorLineSchema = z.object({
+  componentId: z.string().uuid(),
+  quantity: moneyInput,
+  enabled: z.boolean().optional(),
+  conditionDimension: z.string().trim().max(80).optional(),
+});
+
+const tariffCalcSchema = z
+  .object({
+    monthlyFeeCzk: moneyInput.optional(),
+    lines: z
+      .array(
+        z.object({
+          dimension: z.string().trim().min(1).max(80),
+          includedQuantity: moneyInput.optional(),
+          unitPriceCzk: moneyInput.optional(),
+          usedQuantity: moneyInput.optional(),
+        }),
+      )
+      .optional(),
+    assistantsCount: z.number().int().nonnegative().optional(),
+    includedAssistants: z.number().int().nonnegative().optional(),
+    extraAssistantFeeCzk: moneyInput.optional(),
+    discountPercent: moneyInput.optional(),
+  })
+  .optional();
+
+const strategySchema = z
+  .object({
+    markupPercent: moneyInput.optional(),
+    targetMarginPercent: moneyInput.optional(),
+    manualPriceCzk: moneyInput.optional(),
+  })
+  .optional();
+
+function strategyResult(
+  totalCostCents: number,
+  strategy: { markupPercent?: number | string; targetMarginPercent?: number | string; manualPriceCzk?: number | string } | undefined,
+) {
+  const result: Record<string, unknown> = {
+    costPlusPriceCents: null as number | null,
+    targetMarginPriceCents: null as number | null,
+    chosenPriceCents: null as number | null,
+    chosenMarginPercent: null as number | null,
+    chosenMarkupPercent: null as number | null,
+    breakEvenPriceCents: totalCostCents,
+  };
+  if (strategy?.markupPercent !== undefined) {
+    result.costPlusPriceCents = costPlusPriceCents(totalCostCents, strategy.markupPercent);
+  }
+  if (strategy?.targetMarginPercent !== undefined) {
+    result.targetMarginPriceCents = targetMarginPriceCents(totalCostCents, strategy.targetMarginPercent);
+  }
+  const chosen =
+    strategy?.manualPriceCzk !== undefined
+      ? Math.round(Number(strategy.manualPriceCzk) * 100)
+      : strategy?.targetMarginPercent !== undefined
+        ? targetMarginPriceCents(totalCostCents, strategy.targetMarginPercent)
+        : strategy?.markupPercent !== undefined
+          ? costPlusPriceCents(totalCostCents, strategy.markupPercent)
+          : null;
+  result.chosenPriceCents = chosen;
+  if (chosen !== null) {
+    result.chosenMarginPercent = marginPercentFromPrice(chosen, totalCostCents);
+    result.chosenMarkupPercent = markupPercentFromPrice(chosen, totalCostCents);
+  }
+  return result;
+}
+
+async function calculateFromLines(
+  q: QueryFn,
+  lines: { componentId: string; quantity: number | string; enabled?: boolean; conditionDimension?: string }[],
+  extra: {
+    conditions?: Record<string, boolean>;
+    allocation?: Parameters<typeof calculateProfile>[0]["allocation"];
+    tariff?: z.infer<typeof tariffCalcSchema>;
+    strategy?: z.infer<typeof strategySchema>;
+  },
+) {
+  const onDate = new Date().toISOString().slice(0, 10);
+  const fx = await fxRowsForDate(q, onDate);
+  const calcLines: CalcLineInput[] = [];
+  for (const line of lines) {
+    const row = await getComponent(q, line.componentId);
+    if (!row) throw new Error(`Komponenta ${line.componentId} nenalezena.`);
+    const component: CalcComponent = {
+      id: row.id,
+      code: row.code,
+      name: row.name,
+      currency: row.currency,
+      pricingUnit: row.pricing_unit,
+      unitCost: String(row.unit_cost),
+      fixedCost: String(row.fixed_cost),
+      fixedInterval: row.fixed_interval,
+      minCharge: String(row.min_charge),
+      minMonthlyCommitment: String(row.min_monthly_commitment),
+    };
+    calcLines.push({ component, quantity: line.quantity, enabled: line.enabled, conditionDimension: line.conditionDimension });
+  }
+  const profile = calculateProfile({ lines: calcLines, fx, conditions: extra.conditions, allocation: extra.allocation });
+  const tariff = extra.tariff
+    ? calculateTariffRevenue({
+        monthlyFeeCzk: extra.tariff.monthlyFeeCzk ?? 0,
+        lines: (extra.tariff.lines ?? []).map((l) => ({
+          dimension: l.dimension,
+          includedQuantity: l.includedQuantity ?? 0,
+          unitPriceCzk: l.unitPriceCzk ?? 0,
+          usedQuantity: l.usedQuantity ?? 0,
+        })),
+        assistantsCount: extra.tariff.assistantsCount ?? 1,
+        includedAssistants: extra.tariff.includedAssistants ?? 1,
+        extraAssistantFeeCzk: extra.tariff.extraAssistantFeeCzk ?? 0,
+        discountPercent: extra.tariff.discountPercent,
+      })
+    : null;
+  const revenueCents = tariff?.totalCzkCents ?? null;
+  const strategy = strategyResult(profile.totalMonthlyCzkCents, extra.strategy);
+  const grossCents = revenueCents === null ? null : revenueCents - profile.totalMonthlyCzkCents;
+  return {
+    profile,
+    tariff,
+    revenueCents,
+    grossCents,
+    grossMarginPercent: revenueCents !== null && revenueCents > 0 && grossCents !== null
+      ? marginPercentFromPrice(revenueCents, profile.totalMonthlyCzkCents)
+      : null,
+    breakEvenUnits: tariff && tariff.lines.length > 0
+      ? breakEvenUnits({
+          fixedMonthlyCzkCents: profile.fixedMonthlyCzkCents + profile.allocatedCzkCents,
+          unitPriceCzkCents: Math.round(Number(tariff.lines[0].unitPriceCzk) * 100),
+          unitVariableCostCzkCents: profile.lines.length > 0
+            ? Math.round(profile.variableCzkCents / Math.max(1, Number(profile.lines[0].quantity) || 1))
+            : 0,
+        })
+      : null,
+    strategy,
+    fxUsed: fx,
+  };
+}
+
+pricingAdminRouter.post("/calculator", async (req, res) => {
+  const parsed = z
+    .object({
+      lines: z.array(calculatorLineSchema).min(1),
+      conditions: z.record(z.string(), z.boolean()).optional(),
+      allocation: z
+        .object({
+          method: z.string().max(40),
+          sharedPoolCzk: moneyInput.optional(),
+          percent: moneyInput.nullable().optional(),
+          ownQuantity: moneyInput.optional(),
+          totalQuantity: moneyInput.optional(),
+        })
+        .optional(),
+      tariff: tariffCalcSchema,
+      strategy: strategySchema,
+    })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný vstup kalkulačky." });
+  const user = req.user!;
+  try {
+    const result = await withTenant(adminCtx(user), (q) =>
+      calculateFromLines(q, parsed.data.lines, {
+        conditions: parsed.data.conditions,
+        allocation: parsed.data.allocation,
+        tariff: parsed.data.tariff,
+        strategy: parsed.data.strategy,
+      }),
+    );
+    res.json({ result });
+  } catch (error) {
+    res.status(400).json({ error: String(error).slice(0, 300) });
+  }
+});
+
+pricingAdminRouter.post("/calculator/profile", async (req, res) => {
+  const parsed = z
+    .object({
+      assistantId: z.string().uuid(),
+      quantityOverridesByUnit: z.record(z.string(), moneyInput).optional(),
+      allocation: z
+        .object({
+          method: z.string().max(40),
+          sharedPoolCzk: moneyInput.optional(),
+          percent: moneyInput.nullable().optional(),
+          ownQuantity: moneyInput.optional(),
+          totalQuantity: moneyInput.optional(),
+        })
+        .optional(),
+      tariff: tariffCalcSchema,
+      strategy: strategySchema,
+    })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný vstup kalkulačky." });
+  const user = req.user!;
+  try {
+    const result = await withTenant(adminCtx(user), async (q) => {
+      const resolved = await getAssistantProfile(q, parsed.data.assistantId);
+      if (!resolved) throw new Error("Asistent nemá nákladový profil.");
+      const lines = resolved.lines.map((l) => ({
+        componentId: String(l.component_id),
+        quantity:
+          parsed.data.quantityOverridesByUnit?.[String(l.pricing_unit)] ??
+          (l.quantity_assumption === null || l.quantity_assumption === undefined ? 0 : String(l.quantity_assumption)),
+        enabled: l.enabled === true,
+        conditionDimension: String(l.condition_dimension ?? ""),
+      }));
+      return calculateFromLines(q, lines, {
+        allocation: parsed.data.allocation,
+        tariff: parsed.data.tariff,
+        strategy: parsed.data.strategy,
+      });
+    });
+    res.json({ result });
+  } catch (error) {
+    res.status(400).json({ error: String(error).slice(0, 300) });
+  }
+});
+
+pricingAdminRouter.get("/scenarios", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT id, name, inputs, created_at, updated_at FROM pricing_scenarios ORDER BY updated_at DESC`,
+    );
+    return rows;
+  });
+  res.json({ scenarios: data });
+});
+
+const scenarioSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  inputs: z.record(z.string(), z.unknown()),
+});
+
+pricingAdminRouter.post("/scenarios", async (req, res) => {
+  const parsed = scenarioSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný scénář." });
+  const user = req.user!;
+  const row = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `INSERT INTO pricing_scenarios (name, inputs, created_by) VALUES ($1,$2,$3) RETURNING id, name, inputs`,
+      [parsed.data.name, JSON.stringify(parsed.data.inputs), user.id],
+    );
+    await audit(q, user, "pricing.scenario_created", "pricing_scenario", String(rows[0].id), null, { name: parsed.data.name });
+    return rows[0];
+  });
+  res.status(201).json({ scenario: row });
+});
+
+pricingAdminRouter.patch("/scenarios/:id", async (req, res) => {
+  const parsed = scenarioSchema.partial().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný scénář." });
+  const user = req.user!;
+  const row = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `UPDATE pricing_scenarios SET name = COALESCE($2,name), inputs = COALESCE($3,inputs), updated_at = now()
+        WHERE id = $1 RETURNING id, name, inputs`,
+      [req.params.id, parsed.data.name ?? null, parsed.data.inputs ? JSON.stringify(parsed.data.inputs) : null],
+    );
+    return rows[0] ?? null;
+  });
+  if (!row) return res.status(404).json({ error: "Scénář nenalezen." });
+  res.json({ scenario: row });
+});
+
+pricingAdminRouter.delete("/scenarios/:id", async (req, res) => {
+  const user = req.user!;
+  await withTenant(adminCtx(user), async (q) => {
+    await q(`DELETE FROM pricing_scenarios WHERE id = $1`, [req.params.id]);
+    await audit(q, user, "pricing.scenario_deleted", "pricing_scenario", req.params.id, null, {});
+  });
+  res.json({ ok: true });
+});
+
+/* ------------------------------------------------------------------ */
+/* Tarify                                                              */
+/* ------------------------------------------------------------------ */
+
+const tariffLineSchema = z.object({
+  dimension: z.string().trim().min(1).max(80),
+  unit: z.string().trim().min(1).max(60),
+  includedQuantity: moneyInput.optional(),
+  overageUnitPrice: moneyInput.optional(),
+  currency: z.enum(["CZK", "USD", "EUR"]).nullable().optional(),
+});
+
+const tariffSchema = z.object({
+  code: z.string().trim().min(1).max(80),
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(2000).optional(),
+  commercialModel: z.enum(["subscription", "prepaid", "payg", "enterprise", "custom"]).optional(),
+  currency: z.enum(["CZK", "USD", "EUR"]).optional(),
+  status: z.enum(["draft", "active", "archived"]).optional(),
+  monthlyFee: moneyInput.optional(),
+  setupFee: moneyInput.optional(),
+  includedAssistants: z.number().int().nonnegative().optional(),
+  extraAssistantFee: moneyInput.optional(),
+  billingFrequency: z.string().trim().max(40).optional(),
+  minDurationMonths: z.number().int().nonnegative().optional(),
+  validFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  validTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  lines: z.array(tariffLineSchema).optional(),
+});
+
+pricingAdminRouter.get("/tariffs", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT t.id, t.code, t.name, t.description, t.commercial_model, t.currency, t.status,
+              t.monthly_fee, t.setup_fee, t.included_assistants, t.extra_assistant_fee,
+              t.billing_frequency, t.min_duration_months, t.valid_from, t.valid_to, t.metadata, t.version,
+              (SELECT count(*) FROM customer_agreements a WHERE a.tariff_id = t.id AND a.status = 'active') AS active_agreements
+         FROM tariffs t ORDER BY t.name`,
+    );
+    return rows.map((r) => ({
+      ...r,
+      monthlyFee: Number(r.monthly_fee),
+      setupFee: Number(r.setup_fee),
+      extraAssistantFee: Number(r.extra_assistant_fee),
+      activeAgreements: Number(r.active_agreements),
+    }));
+  });
+  res.json({ tariffs: data });
+});
+
+pricingAdminRouter.get("/tariffs/:id", async (req, res) => {
+  const user = req.user!;
+  const data = await withTenant(adminCtx(user), (q) => getTariffWithLines(q, req.params.id));
+  if (!data) return res.status(404).json({ error: "Tarif nenalezen." });
+  res.json({ tariff: data.tariff, lines: data.lines });
+});
+
+pricingAdminRouter.post("/tariffs", async (req, res) => {
+  const parsed = tariffSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný tarif.", detail: parsed.error.issues[0]?.message });
+  const user = req.user!;
+  try {
+    const created = await withTenant(adminCtx(user), async (q) => {
+      const full = await createTariff(q, user.id, parsed.data);
+      await audit(q, user, "pricing.tariff_created", "tariff", String(full!.tariff.id), null, { code: parsed.data.code });
+      return full;
+    });
+    res.status(201).json({ tariff: created!.tariff, lines: created!.lines });
+  } catch {
+    res.status(409).json({ error: "Tarif s tímto kódem už existuje." });
+  }
+});
+
+pricingAdminRouter.patch("/tariffs/:id", async (req, res) => {
+  const parsed = tariffSchema.partial().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatná úprava tarifu." });
+  const user = req.user!;
+  const updated = await withTenant(adminCtx(user), async (q) => {
+    const full = await updateTariff(q, user.id, req.params.id, parsed.data);
+    if (full) {
+      await audit(q, user, "pricing.tariff_updated", "tariff", String(full.tariff.id), null, {
+        version: full.tariff.version,
+      });
+    }
+    return full;
+  });
+  if (!updated) return res.status(404).json({ error: "Tarif nenalezen." });
+  res.json({ tariff: updated.tariff, lines: updated.lines });
+});
+
+pricingAdminRouter.post("/tariffs/:id/duplicate", async (req, res) => {
+  const user = req.user!;
+  const created = await withTenant(adminCtx(user), async (q) => {
+    const source = await getTariffWithLines(q, req.params.id);
+    if (!source) return null;
+    const t = source.tariff as Record<string, unknown>;
+    let code = `${String(t.code)}-copy`;
+    for (let attempt = 2; attempt < 50; attempt += 1) {
+      const existing = await one(q, `SELECT id FROM tariffs WHERE code = $1`, [code]);
+      if (!existing) break;
+      code = `${String(t.code)}-copy-${attempt}`;
+    }
+    const full = await createTariff(q, user.id, {
+      code,
+      name: `${String(t.name)} (kopie)`,
+      description: String(t.description ?? ""),
+      commercialModel: String(t.commercial_model),
+      currency: String(t.currency),
+      status: "draft",
+      monthlyFee: String(t.monthly_fee),
+      setupFee: String(t.setup_fee),
+      includedAssistants: Number(t.included_assistants),
+      extraAssistantFee: String(t.extra_assistant_fee),
+      billingFrequency: String(t.billing_frequency),
+      minDurationMonths: Number(t.min_duration_months),
+      validFrom: (t.valid_from as string) ?? null,
+      validTo: (t.valid_to as string) ?? null,
+      metadata: (t.metadata as Record<string, unknown>) ?? {},
+      lines: source.lines.map((l) => ({
+        dimension: String(l.dimension),
+        unit: String(l.unit),
+        includedQuantity: String(l.included_quantity),
+        overageUnitPrice: String(l.overage_unit_price),
+        currency: (l.currency as string) ?? null,
+      })),
+    });
+    await audit(q, user, "pricing.tariff_duplicated", "tariff", String(full!.tariff.id), null, { from: req.params.id });
+    return full;
+  });
+  if (!created) return res.status(404).json({ error: "Tarif nenalezen." });
+  res.status(201).json({ tariff: created.tariff, lines: created.lines });
+});
+
+/* ------------------------------------------------------------------ */
+/* Zákaznické dohody                                                    */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/agreements", async (req, res) => {
+  const user = req.user!;
+  const clientId = typeof req.query.client_id === "string" && req.query.client_id ? req.query.client_id : null;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT a.id, a.client_id, c.company_name, a.tariff_id, t.name AS tariff_name, t.code AS tariff_code,
+              a.tariff_version, a.status, a.effective_from, a.expires_at,
+              a.custom_monthly_fee, a.discount_percent, a.spending_limit_czk, a.overrides, a.notes, a.version
+         FROM customer_agreements a
+         JOIN clients c ON c.id = a.client_id
+         JOIN tariffs t ON t.id = a.tariff_id
+        WHERE ($1::uuid IS NULL OR a.client_id = $1)
+        ORDER BY a.created_at DESC`,
+      [clientId],
+    );
+    return rows;
+  });
+  res.json({ agreements: data });
+});
+
+const agreementSchema = z.object({
+  clientId: z.string().uuid(),
+  tariffId: z.string().uuid(),
+  effectiveFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  customMonthlyFee: moneyInput.nullable().optional(),
+  discountPercent: moneyInput.optional(),
+  spendingLimitCzk: moneyInput.nullable().optional(),
+  overrides: z.record(z.string(), z.unknown()).optional(),
+  notes: z.string().max(2000).optional(),
+});
+
+pricingAdminRouter.post("/agreements", async (req, res) => {
+  const parsed = agreementSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatná dohoda." });
+  const user = req.user!;
+  try {
+    const created = await withTenant(adminCtx(user), async (q) => {
+      const agreement = await createAgreementTx(q, user, parsed.data);
+      if (agreement) {
+        await audit(q, user, "pricing.agreement_created", "customer_agreement", String(agreement.id), parsed.data.clientId, {
+          tariffId: parsed.data.tariffId,
+          tariffVersion: agreement.tariff_version,
+        });
+      }
+      return agreement;
+    });
+    if (!created) return res.status(404).json({ error: "Klient nebo tarif nenalezen." });
+    res.status(201).json({ agreement: created });
+  } catch {
+    res.status(409).json({ error: "Dohodu se nepodařilo založit." });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Finanční přehled                                                    */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/financial-summary", async (req, res) => {
+  const user = req.user!;
+  const from = typeof req.query.from === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from) ? req.query.from : null;
+  const to = typeof req.query.to === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to) ? req.query.to : null;
+  const clientId = typeof req.query.client_id === "string" && req.query.client_id ? req.query.client_id : null;
+  const assistantId = typeof req.query.assistant_id === "string" && req.query.assistant_id ? req.query.assistant_id : null;
+  const tariffId = typeof req.query.tariff_id === "string" && req.query.tariff_id ? req.query.tariff_id : null;
+
+  const where = `
+    WHERE ($1::date IS NULL OR u.occurred_at >= $1::timestamptz)
+      AND ($2::date IS NULL OR u.occurred_at < ($2::date + 1))
+      AND ($3::uuid IS NULL OR u.client_id = $3)
+      AND ($4::uuid IS NULL OR u.assistant_id = $4)
+      AND ($5::uuid IS NULL OR u.tariff_id = $5)`;
+  const params = [from, to, clientId, assistantId, tariffId];
+  const costExpr = `coalesce(pcr.actual_czk, pcr.estimated_czk, u.provider_cost_czk, u.cost_czk, 0)`;
+
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const totals = await one<Record<string, string>>(
+      q,
+      `SELECT coalesce(sum(u.amount_czk),0) AS revenue,
+              coalesce(sum(${costExpr}),0) AS cost,
+              coalesce(sum(coalesce(pcr.estimated_czk, u.provider_cost_czk, u.cost_czk, 0)),0) AS estimated,
+              coalesce(sum(pcr.actual_czk),0) AS actual,
+              count(*)::text AS events,
+              count(*) FILTER (WHERE pcr.status = 'actual')::text AS actual_events,
+              count(*) FILTER (WHERE pcr.id IS NULL AND coalesce(u.provider_cost_czk, u.cost_czk, 0) <= 0)::text AS uncosted_events
+         FROM usage_events u
+         LEFT JOIN provider_cost_records pcr ON pcr.usage_event_id = u.id ${where}`,
+      params,
+    );
+    const byClient = await q<Record<string, unknown>>(
+      `SELECT u.client_id, c.company_name,
+              coalesce(sum(u.amount_czk),0) AS revenue,
+              coalesce(sum(${costExpr}),0) AS cost,
+              count(*)::int AS events
+         FROM usage_events u
+         JOIN clients c ON c.id = u.client_id
+         LEFT JOIN provider_cost_records pcr ON pcr.usage_event_id = u.id ${where}
+        GROUP BY u.client_id, c.company_name
+        ORDER BY revenue DESC`,
+      params,
+    );
+    const byTariff = await q<Record<string, unknown>>(
+      `SELECT u.tariff_id, coalesce(t.name, 'Bez tarifu (legacy)') AS tariff_name,
+              coalesce(sum(u.amount_czk),0) AS revenue,
+              coalesce(sum(${costExpr}),0) AS cost,
+              count(*)::int AS events
+         FROM usage_events u
+         LEFT JOIN tariffs t ON t.id = u.tariff_id
+         LEFT JOIN provider_cost_records pcr ON pcr.usage_event_id = u.id ${where}
+        GROUP BY u.tariff_id, t.name
+        ORDER BY revenue DESC`,
+      params,
+    );
+    const counts = await one<{ clients: string; assistants: string }>(
+      q,
+      `SELECT (SELECT count(*)::text FROM clients WHERE status = 'active') AS clients,
+              (SELECT count(*)::text FROM assistants WHERE status = 'active') AS assistants`,
+    );
+    return { totals, byClient, byTariff, counts };
+  });
+
+  const revenueCents = toCents(data.totals!.revenue);
+  const costCents = toCents(data.totals!.cost);
+  const grossCents = revenueCents - costCents;
+  const decorate = (rows: Record<string, unknown>[]) =>
+    rows.map((r) => {
+      const rev = toCents(String(r.revenue));
+      const cost = toCents(String(r.cost));
+      return {
+        ...r,
+        revenueCzk: fromCents(rev),
+        costCzk: fromCents(cost),
+        grossCzk: fromCents(rev - cost),
+        marginPercent: rev > 0 ? marginPercentFromPrice(rev, cost) : null,
+      };
+    });
+
+  res.json({
+    summary: {
+      revenueCzk: fromCents(revenueCents),
+      estimatedCostCzk: fromCents(toCents(data.totals!.estimated)),
+      actualCostCzk: fromCents(toCents(data.totals!.actual)),
+      costUsedCzk: fromCents(costCents),
+      grossContributionCzk: fromCents(grossCents),
+      grossMarginPercent: revenueCents > 0 ? marginPercentFromPrice(revenueCents, costCents) : null,
+      events: Number(data.totals!.events),
+      eventsWithActualCost: Number(data.totals!.actual_events),
+      eventsWithoutCost: Number(data.totals!.uncosted_events),
+      activeClients: Number(data.counts!.clients),
+      activeAssistants: Number(data.counts!.assistants),
+      avgRevenuePerClientCzk:
+        Number(data.counts!.clients) > 0 ? fromCents(Math.round(revenueCents / Number(data.counts!.clients))) : null,
+      avgCostPerAssistantCzk:
+        Number(data.counts!.assistants) > 0 ? fromCents(Math.round(costCents / Number(data.counts!.assistants))) : null,
+    },
+    byClient: decorate(data.byClient),
+    byTariff: decorate(data.byTariff),
+    unprofitableClients: decorate(data.byClient.filter((r) => toCents(String(r.revenue)) < toCents(String(r.cost)))),
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Náklady poskytovatele + rekonsiliace + úpravy                        */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/provider-costs", async (req, res) => {
+  const user = req.user!;
+  const status = typeof req.query.status === "string" && req.query.status ? req.query.status : null;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT p.id, p.usage_event_id, u.external_id, u.client_id, c.company_name,
+              u.assistant_id, p.provider, p.estimated_czk, p.actual_amount, p.actual_currency,
+              p.actual_czk, p.fx_rate, p.status, p.source, p.updated_at
+         FROM provider_cost_records p
+         JOIN usage_events u ON u.id = p.usage_event_id
+         JOIN clients c ON c.id = u.client_id
+        WHERE ($1::text IS NULL OR p.status = $1)
+        ORDER BY p.updated_at DESC LIMIT 200`,
+      [status],
+    );
+    return rows;
+  });
+  res.json({ records: data });
+});
+
+const reconcileSchema = z.object({
+  actualAmount: moneyInput,
+  actualCurrency: z.enum(["CZK", "USD", "EUR"]),
+  fxRate: z.union([z.number().positive(), z.string().regex(/^\d+(\.\d+)?$/)]).optional(),
+  reason: z.string().max(500).optional(),
+});
+
+pricingAdminRouter.post("/provider-costs/:usageEventId/reconcile", async (req, res) => {
+  const parsed = reconcileSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatná rekonsiliace." });
+  const user = req.user!;
+  const updated = await withTenant(adminCtx(user), async (q) => {
+    const usage = await one<{ id: string; client_id: string; occurred_at: string }>(
+      q,
+      `SELECT id, client_id, occurred_at::text AS occurred_at FROM usage_events WHERE id = $1`,
+      [req.params.usageEventId],
+    );
+    if (!usage) return null;
+    const onDate = usage.occurred_at.slice(0, 10);
+    let actualCzk: string | null = null;
+    let fxRate: string | null = null;
+    let status = "manual";
+    if (parsed.data.actualCurrency === "CZK") {
+      actualCzk = String(parsed.data.actualAmount);
+      fxRate = "1";
+    } else if (parsed.data.fxRate !== undefined) {
+      // Ruční přepis kurzu má přednost před kurzovním lístkem (audit níže).
+      const converted = dec(parsed.data.actualAmount) * dec(parsed.data.fxRate) / 100000000n;
+      actualCzk = decToString(converted);
+      fxRate = String(parsed.data.fxRate);
+    } else {
+      const converted = await convertAmountToCzkCents(q, parsed.data.actualAmount, parsed.data.actualCurrency, onDate);
+      if (converted) {
+        actualCzk = decToString(decFromCents(converted.cents));
+        fxRate = converted.rate;
+      } else {
+        status = "unconverted";
+      }
+    }
+    const rows = await q<Record<string, unknown>>(
+      `INSERT INTO provider_cost_records
+         (usage_event_id, provider, estimated_czk, actual_amount, actual_currency, actual_czk,
+          fx_rate, fx_base, fx_quote, status, source, snapshot, created_by)
+       VALUES ($1,'',NULL,$2,$3,$4,$5,$6,$7,$8,'manual',$9,$10)
+       ON CONFLICT (usage_event_id) DO UPDATE SET
+         actual_amount = EXCLUDED.actual_amount,
+         actual_currency = EXCLUDED.actual_currency,
+         actual_czk = EXCLUDED.actual_czk,
+         fx_rate = EXCLUDED.fx_rate,
+         fx_base = EXCLUDED.fx_base,
+         fx_quote = EXCLUDED.fx_quote,
+         status = EXCLUDED.status,
+         source = 'manual',
+         snapshot = provider_cost_records.snapshot || EXCLUDED.snapshot,
+         updated_at = now()
+       RETURNING id, usage_event_id, actual_amount, actual_currency, actual_czk, fx_rate, status`,
+      [
+        usage.id,
+        String(parsed.data.actualAmount),
+        parsed.data.actualCurrency,
+        actualCzk,
+        fxRate,
+        parsed.data.actualCurrency,
+        "CZK",
+        status,
+        JSON.stringify({ reconciliation: { by: user.email, reason: parsed.data.reason ?? "" } }),
+        user.id,
+      ],
+    );
+    await audit(q, user, "pricing.provider_cost_reconciled", "provider_cost_record", String(rows[0].id), usage.client_id, {
+      actualAmount: String(parsed.data.actualAmount),
+      actualCurrency: parsed.data.actualCurrency,
+      actualCzk,
+      status,
+    });
+    return rows[0];
+  });
+  if (!updated) return res.status(404).json({ error: "Usage událost nenalezena." });
+  res.json({ record: updated });
+});
+
+pricingAdminRouter.get("/adjustments", async (req, res) => {
+  const user = req.user!;
+  const clientId = typeof req.query.client_id === "string" && req.query.client_id ? req.query.client_id : null;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT id, client_id, usage_event_id, assistant_id, kind, amount_czk, reason, metadata, created_at
+         FROM financial_adjustments
+        WHERE ($1::uuid IS NULL OR client_id = $1)
+        ORDER BY created_at DESC LIMIT 200`,
+      [clientId],
+    );
+    return rows;
+  });
+  res.json({ adjustments: data });
+});
+
+pricingAdminRouter.post("/adjustments", async (req, res) => {
+  const parsed = z
+    .object({
+      clientId: z.string().uuid(),
+      usageEventId: z.string().uuid().nullable().optional(),
+      assistantId: z.string().uuid().nullable().optional(),
+      kind: z.enum(["credit", "debit", "waiver", "correction"]),
+      amountCzk: z.union([z.number(), z.string().regex(/^-?\d+(\.\d+)?$/)]),
+      reason: z.string().trim().min(1).max(1000),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatná úprava." });
+  const user = req.user!;
+  const created = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `INSERT INTO financial_adjustments (client_id, usage_event_id, assistant_id, kind, amount_czk, reason, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, client_id, kind, amount_czk, reason, created_at`,
+      [
+        parsed.data.clientId,
+        parsed.data.usageEventId ?? null,
+        parsed.data.assistantId ?? null,
+        parsed.data.kind,
+        String(parsed.data.amountCzk),
+        parsed.data.reason,
+        user.id,
+      ],
+    );
+    await audit(q, user, "pricing.adjustment_created", "financial_adjustment", String(rows[0].id), parsed.data.clientId, {
+      kind: parsed.data.kind,
+      amountCzk: String(parsed.data.amountCzk),
+    });
+    return rows[0];
+  });
+  res.status(201).json({ adjustment: created });
+});
+
+/* ------------------------------------------------------------------ */
+/* Portál: komerční přehled klienta (jen jeho vlastní prodejní údaje)   */
+/* ------------------------------------------------------------------ */
+
+export const pricingPortalRouter = Router();
+pricingPortalRouter.use(requireClient);
+
+const DIMENSION_USAGE: Record<string, { service: string; unit: string }> = {
+  voice_minutes: { service: "vapi", unit: "minute" },
+  sms: { service: "sms", unit: "message" },
+  whatsapp_messages: { service: "whatsapp", unit: "message" },
+  whatsapp: { service: "whatsapp", unit: "message" },
+};
+
+pricingPortalRouter.get("/", async (req, res) => {
+  const user = req.user!;
+  const clientId = user.clientId;
+  if (!clientId) return res.status(403).json({ error: "Chybí kontext klienta." });
+  const ctx = { userId: user.id, role: "client" as const, clientId };
+  const data = await withTenant(ctx, async (q) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const agreement = await resolveActiveAgreement(q, clientId, today);
+    const budget = await budgetProfile(q, clientId);
+    const credit = await one<{ credit_balance_czk: string }>(
+      q,
+      `SELECT credit_balance_czk FROM clients WHERE id = $1`,
+      [clientId],
+    );
+    if (!agreement) {
+      return {
+        agreement: null,
+        lines: [],
+        budget,
+        prepaidBalanceCzk: credit ? Number(credit.credit_balance_czk) : 0,
+      };
+    }
+    const { tariff, lines } = await tariffLinesForAgreement(q, agreement);
+    const period = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Prague", year: "numeric", month: "2-digit" }).format(new Date());
+    const usedRows = await q<{ service: string; unit: string; quantity: string }>(
+      `SELECT service, unit, coalesce(sum(quantity),0)::text AS quantity
+         FROM usage_events WHERE client_id = $1 AND budget_period = $2 GROUP BY service, unit`,
+      [clientId, period],
+    );
+    const usedFor = (dimension: string) => {
+      const mapped = DIMENSION_USAGE[dimension];
+      const row = mapped
+        ? usedRows.find((r) => r.service === mapped.service && r.unit === mapped.unit)
+        : usedRows.find((r) => r.service === dimension);
+      return row ? Number(row.quantity) : 0;
+    };
+    const overrides = agreement.overrides ?? {};
+    const commercialLines = lines.map((l) => {
+      const dimension = String(l.dimension);
+      const override = (overrides[dimension] as Record<string, unknown> | undefined) ?? {};
+      const included =
+        override.included_quantity !== undefined ? Number(override.included_quantity) : Number(l.included_quantity ?? 0);
+      const used = usedFor(dimension);
+      return {
+        dimension,
+        unit: String(l.unit),
+        includedQuantity: included,
+        usedQuantity: used,
+        remainingQuantity: Math.max(0, included - used),
+        overageUnitPrice: override.unit_price !== undefined ? Number(override.unit_price) : Number(l.overage_unit_price ?? 0),
+        currency: String(l.currency ?? tariff?.currency ?? "CZK"),
+      };
+    });
+    return {
+      agreement: {
+        tariffName: String(tariff?.name ?? "Tarif"),
+        commercialModel: String(tariff?.commercial_model ?? ""),
+        tariffVersion: agreement.tariff_version,
+        monthlyFeeCzk:
+          agreement.custom_monthly_fee !== null && agreement.custom_monthly_fee !== undefined
+            ? Number(agreement.custom_monthly_fee)
+            : Number(tariff?.monthly_fee ?? 0),
+        currency: String(tariff?.currency ?? "CZK"),
+        status: "active",
+        effectiveFrom: today,
+      },
+      lines: commercialLines,
+      budget,
+      prepaidBalanceCzk: credit ? Number(credit.credit_balance_czk) : 0,
+    };
+  });
+  res.json(data);
+});
+
+// Referenční importy pro stromové otestování typů (fx helpery se používají
+// v ingest integraci; tady držíme veřejné API modulu pohromadě).
+export const __pricingInternals = { latestFxRate, estimateAssistantVariableCost };
+
+export { dec, decToNumber };
