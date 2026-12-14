@@ -125,3 +125,11 @@ archivu. Po obnově běží `scripts/post-restore.sql` a `ANALYZE`.
   `rboard` s `no-new-privileges`.
 - Změny DNS, firewallu, veřejných certifikátů a Tailscale konfigurace
   vyžadují samostatnou autorizaci — v tomto nasazení se neprováděly.
+
+## Vercel + Funnel veřejná cesta (2026-12-14)
+
+- Frontend: `https://rboard-lilac.vercel.app` (Vercel projekt `mates-projects-f1486734/rboard`, GitHub `mates732/rBoard` připojený).
+- Architektura: prohlížeč → Vercel (SPA + rewrites) → Tailscale Funnel `https://rflow-server.tail315a8d.ts.net:10000` → Dell `127.0.0.1:8081` (Caddy) → API. Dell `.env` `RBOARD_TRUSTED_ORIGINS` obsahuje produkční Vercel origin.
+- Kontrola koncového stavu: `curl https://rboard-lilac.vercel.app/healthz` = 200 `database: up`; přihlášení admina přes web; špatné heslo 401.
+- Vypnutí veřejné cesty: `sudo tailscale funnel --https=10000 off` (případně `tailscale funnel reset` pro všechny Funnel cesty — pozor, smaže i původní `:443`); API dál běží lokálně na `127.0.0.1:8081` a neveřejném `:5555` tunelu.
+- Známý nedodělek: commit `c429146` nepushnutý (deploy klíč bez write přístupu do `mates732/rBoard`); po udělení přístupu pushnout a produkce se sama nasadí z Gitu.

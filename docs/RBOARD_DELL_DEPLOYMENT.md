@@ -135,3 +135,12 @@ server-dashboard služby ani její cron položka. Git: žádný commit, žádný
 4. Cíl pro kopírování záloh mimo server.
 5. Vlastní pojmenovaní administrátoři (bootstrap účet je zástupné jméno
    na tailnet doméně); po Vapi testu TEST CLIENTa smazat/rotovat.
+
+## Vercel frontend + Tailscale Funnel (2026-12-14)
+
+- Vercel projekt `mates-projects-f1486734/rboard`, produkční URL `https://rboard-lilac.vercel.app` (veřejná, root 200), GitHub propojení `mates732/rBoard` aktivní (auto-deploy při pushi na `main`).
+- `vercel.json`: build přes Bun (`bun install --frozen-lockfile`, `bun run build`), rewrites `/api/*`, `/healthz`, `/readyz` → `https://rflow-server.tail315a8d.ts.net:10000/...`, SPA fallback na `/index.html`.
+- Dell cesta: Vercel → Funnel `:10000` → `http://127.0.0.1:8081` (Caddy loopback, `deploy/Caddyfile.dell`) → `api:3000`. Původní Funnel `:443` → `127.0.0.1:5555` nedotčen.
+- `RBOARD_TRUSTED_ORIGINS` v Dell `.env` obsahuje `https://rboard-lilac.vercel.app` (ověřeno: povolený origin → 401 při špatném hesle, cizí origin → 403).
+- Stav: produkce nasazena z CLI (zdroj = commit `c429146` lokálně). Push commitu `c429146` čeká na přidání existujícího deploy klíče `~/.ssh/github_rflow_write.pub` s právem zápisu do repozitáře `mates732/rBoard` (Settings → Deploy keys → Allow write access) vlastníkem na GitHubu; po pushi Vercel automaticky nasadí produkci z Gitu.
+- Funnel port 10000 zatím nepovolený (rewrite `/healthz` přes Vercel vrací 502) — vyžaduje `sudo tailscale funnel --bg --yes --https=10000 http://127.0.0.1:8081` od vlastníka.
