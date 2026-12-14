@@ -26,7 +26,9 @@ process.env.RBOARD_DB_APP_PASSWORD = "";
 process.env.RBOARD_SEED_DEMO = "false";
 process.env.RBOARD_WORKER_ENABLED = "false";
 // Vapi v testech nikdy nesmí volat síť – klíč schválně chybí.
-delete process.env.VAPI_API_KEY;
+// Prázdný řetězec místo `delete`: Bun po preload načítá `.env` a delete by
+// klíč z produkčního `.env` vrátil zpět do prostředí testů.
+process.env.VAPI_API_KEY = "";
 
 beforeAll(async () => {
   const { authPool } = await import("../server/db");

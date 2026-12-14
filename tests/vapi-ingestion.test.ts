@@ -524,3 +524,77 @@ describe("mapování výsledku a evidence", () => {
     expect(outcome.status).toBe("ignored");
   });
 });
+
+/* ------------------------- zúčtování hovoru -------------------------- */
+
+async function assistantExternalIdOf(clientId: string): Promise<string> {
+  const { rows } = await authPool.query<{ external_id: string }>(
+    `SELECT external_id FROM assistants WHERE client_id = $1 LIMIT 1`,
+    [clientId],
+  );
+  return rows[0].external_id;
+}
+
+async function usageOf(clientId: string) {
+  const { rows } = await authPool.query<Record<string, unknown>>(
+    `SELECT external_id, service, event_type, quantity, unit, amount_czk
+       FROM usage_events WHERE client_id = $1 ORDER BY occurred_at`,
+    [clientId],
+  );
+  return rows;
+}
+
+describe("zúčtování end-of-call do rozpočtu", () => {
+  test("end-of-call zapíše usage v minutách (sazba klienta)", async () => {
+    const client = await makeClient();
+    const callId = `vt-${randomUUID()}`;
+    const result = await post(
+      endOfCall({ callId, assistantId: await assistantExternalIdOf(client.clientId) }),
+    );
+    expect(result.status).toBe(200);
+    expect(result.body.status).toBe("processed");
+    const usage = await usageOf(client.clientId);
+    expect(usage).toHaveLength(1);
+    expect(usage[0].external_id).toBe(`vapi:call:${callId}`);
+    expect(usage[0].service).toBe("vapi");
+    // Výchozí tvar má 125 s hovoru; množství se ukládá zaokrouhlené na 3 místa.
+    expect(Number(usage[0].quantity)).toBeCloseTo(125 / 60, 2);
+    expect(Number(usage[0].amount_czk)).toBeGreaterThan(0);
+  });
+
+  test("duplicitní end-of-call nezapíše usage ani hovor podruhé", async () => {
+    const client = await makeClient();
+    const callId = `vt-${randomUUID()}`;
+    const event = endOfCall({ callId, assistantId: await assistantExternalIdOf(client.clientId) });
+    expect((await post(event)).status).toBe(200);
+    expect((await post(event)).status).toBe(200);
+    expect(await usageOf(client.clientId)).toHaveLength(1);
+    expect(await callsOf(client.clientId)).toHaveLength(1);
+  });
+
+  test("neukončený status-update usage nezapíše", async () => {
+    const client = await makeClient();
+    const callId = `vt-${randomUUID()}`;
+    const result = await post({
+      message: {
+        type: "status-update",
+        status: "in-progress",
+        timestamp: Date.now(),
+        call: { id: callId, type: "inboundPhoneCall", status: "in-progress" },
+        assistant: { id: await assistantExternalIdOf(client.clientId) },
+      },
+    });
+    expect(result.status).toBe(200);
+    expect(await usageOf(client.clientId)).toHaveLength(0);
+  });
+
+  test("neplatná tolerance v env nespadne na NaN – replay okno drží default", async () => {
+    const { webhookAuthConfig } = await import("../server/vapi-webhook");
+    const parsed = (v?: string) =>
+      webhookAuthConfig({ VAPI_WEBHOOK_TOLERANCE_MS: v } as NodeJS.ProcessEnv).toleranceMs;
+    expect(parsed("abc")).toBe(5 * 60 * 1000);
+    expect(parsed("0")).toBe(5 * 60 * 1000);
+    expect(parsed("-10")).toBe(5 * 60 * 1000);
+    expect(parsed("900000")).toBe(900000);
+  });
+});

@@ -26,7 +26,9 @@
  *      jen stabilní reference (`recording_ref`), kterou server použije při
  *      proxy. Do logů se URL nedostane.
  */
-import { authPool, one, type QueryFn } from "./db";
+import { authPool, one, type QueryFn, type TenantContext } from "./db";
+import { recordBillableUsage } from "./budget";
+import { postBudgetRateFor } from "./budget-config";
 import { log } from "./logger";
 
 /** Zpráva, jak ji posílá Vapi. Všechna pole jsou volitelná – payload je cizí. */
@@ -274,6 +276,7 @@ export async function ingestVapiMessage(message: VapiMessage): Promise<IngestOut
     }
 
     const callId = await upsertCall(message, assistant, callExternalId);
+    await recordCallUsage(message, assistant, callExternalId);
     await markDelivery(claimed.id, "processed", null);
     return { status: "processed", callId, deliveryId: claimed.id };
   } catch (error) {
@@ -381,6 +384,51 @@ async function upsertCall(
   );
 
   return rows[0].id;
+}
+
+/**
+ * Zúčtování hovoru do rozpočtu (`usage_events`).
+ *
+ * Bez tohohle by end-of-call-report jen uložil historii a budget by nikdy
+ * nezjistil skutečnou spotřebu – rozpočtová pauza asistenta by se z reálných
+ * hovorů nikdy nespustila. Idempotence: `external_id` je odvozené z Vapi call
+ * ID a `recordBillableUsage` duplikát pozná a nic nezapíše znovu. Jednotkovou
+ * cenu počítáme tady z rozpočtové konfigurace klienta – fallback uvnitř budgetu
+ * platí jen v omezeném rozpočtu, neomezený by jinak účtoval 0.
+ * Náklad (costCzk) neznáme v Kč bez kurzového přepočtu z USD, proto 0.
+ */
+const SYSTEM_CTX: TenantContext = {
+  userId: "00000000-0000-0000-0000-000000000000",
+  role: "admin",
+  clientId: null,
+};
+
+async function recordCallUsage(
+  message: VapiMessage,
+  assistant: AssistantRow,
+  callExternalId: string,
+): Promise<void> {
+  if (str(message.type) !== "end-of-call-report") return;
+  const call = obj(message.call);
+  const startedAt = isoOrNull(message.startedAt) ?? isoOrNull(call.startedAt);
+  const endedAt = isoOrNull(message.endedAt) ?? isoOrNull(call.endedAt);
+  const duration = durationFrom(startedAt, endedAt, numOrNull(call.durationSeconds));
+  if (!duration || duration <= 0) return;
+  const unitPriceCzk = await postBudgetRateFor(poolQuery, assistant.client_id, "vapi");
+  await recordBillableUsage(SYSTEM_CTX, {
+    clientId: assistant.client_id,
+    assistantId: assistant.id,
+    service: "vapi",
+    eventType: "voice_minutes",
+    quantity: duration / 60,
+    unit: "minute",
+    occurredAt: endedAt ?? startedAt ?? new Date().toISOString(),
+    externalId: `vapi:call:${callExternalId}`,
+    unitPriceCzk,
+    costCzk: 0,
+    dataOrigin: "production",
+    metadata: { source: "vapi-webhook", callExternalId },
+  });
 }
 
 /**

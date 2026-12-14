@@ -190,22 +190,37 @@ describe("obnova po restartu procesu", () => {
     await recordBillableUsage(adminCtx, event(clientId, { quantity: 1, unitPriceCzk: 10 }));
 
     // Bez klíče se nic nedoručí, ale stav zůstane čekající (ne „hotovo“).
-    const first = await syncAssistant(assistantId!);
-    expect(first.status).toBe("not_configured");
+    // Prostředí nastavujeme explicitně: v plné sadě může worker proces
+    // načíst produkční `.env` (Bun autoload) a klíč by tu zůstal z dřívějška.
+    const prevKey = process.env.VAPI_API_KEY;
+    const prevBase = process.env.VAPI_API_BASE_URL;
+    const prevTimeout = process.env.VAPI_TIMEOUT_MS;
+    process.env.VAPI_API_KEY = "";
+    delete process.env.VAPI_API_BASE_URL;
+    delete process.env.VAPI_TIMEOUT_MS;
+    try {
+      const first = await syncAssistant(assistantId!);
+      expect(first.status).toBe("not_configured");
 
-    const state = await authPool.query<{ desired_status: string; applied_status: string }>(
-      `SELECT desired_status, applied_status FROM assistant_remote_state WHERE assistant_id = $1`,
-      [assistantId],
-    );
-    expect(state.rows[0].desired_status).toBe("paused");
-    expect(state.rows[0].applied_status).toBe("active");
+      const state = await authPool.query<{ desired_status: string; applied_status: string }>(
+        `SELECT desired_status, applied_status FROM assistant_remote_state WHERE assistant_id = $1`,
+        [assistantId],
+      );
+      expect(state.rows[0].desired_status).toBe("paused");
+      expect(state.rows[0].applied_status).toBe("active");
 
-    // Další běh (jiný proces) záznam znovu najde jako čekající.
-    await authPool.query(`UPDATE assistant_remote_state SET next_attempt_at = now() WHERE assistant_id = $1`, [
-      assistantId,
-    ]);
-    const due = await syncDueRemote(20);
-    expect(due.some((r) => r.assistantId === assistantId)).toBe(true);
+      // Další běh (jiný proces) záznam znovu najde jako čekající.
+      await authPool.query(`UPDATE assistant_remote_state SET next_attempt_at = now() WHERE assistant_id = $1`, [
+        assistantId,
+      ]);
+      const due = await syncDueRemote(20);
+      expect(due.some((r) => r.assistantId === assistantId)).toBe(true);
+    } finally {
+      if (prevKey === undefined) delete process.env.VAPI_API_KEY;
+      else process.env.VAPI_API_KEY = prevKey;
+      if (prevBase !== undefined) process.env.VAPI_API_BASE_URL = prevBase;
+      if (prevTimeout !== undefined) process.env.VAPI_TIMEOUT_MS = prevTimeout;
+    }
   });
 
   test("zaseknutá úloha se po restartu neztratí a fronta je čitelná", async () => {

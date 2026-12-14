@@ -37,7 +37,12 @@ export function webhookAuthConfig(env: NodeJS.ProcessEnv = process.env): Webhook
     hmacSecret: env.VAPI_WEBHOOK_SECRET ?? env.RBOARD_WEBHOOK_SECRET ?? "",
     token: env.VAPI_WEBHOOK_TOKEN ?? "",
     // Dokumentace doporučuje okno delší než celkové zpoždění opakování.
-    toleranceMs: Number(env.VAPI_WEBHOOK_TOLERANCE_MS ?? 5 * 60 * 1000),
+    // Neplatná hodnota (NaN, 0, záporná) nesmí okno tiše vypnout – porovnání
+    // `Math.abs(...) > NaN` je vždy false a replay ochrana by beze stopy zmizela.
+    toleranceMs: (() => {
+      const parsed = Number(env.VAPI_WEBHOOK_TOLERANCE_MS ?? 5 * 60 * 1000);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 5 * 60 * 1000;
+    })(),
   };
 }
 
