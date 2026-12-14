@@ -27,15 +27,23 @@
  *      proxy. Do logů se URL nedostane.
  */
 import { authPool, one, type QueryFn, type TenantContext } from "./db";
-import { recordBillableUsage } from "./budget";
+import { pauseAssistantsForLimit, recordBillableUsage, type BudgetOutcome } from "./budget";
 import { postBudgetRateFor } from "./budget-config";
 import { log } from "./logger";
+import { fromCents, toCents } from "./money";
+import { convertAmountToCzkCents, estimateAssistantVariableCost } from "./pricing/service";
 import {
-  convertAmountToCzkCents,
-  estimateAssistantVariableCost,
-  resolveActiveAgreement,
-  tariffLinesForAgreement,
-} from "./pricing/service";
+  CUSTOMER_SCOPE_ASSISTANT,
+  addClientCredit,
+  assessCommercial,
+  deductClientCredit,
+  evaluateCommercialState,
+  notifyThresholdCrossings,
+  upsertLimitState,
+  withCommercialLock,
+  writeLedger,
+  type CommercialAssessment,
+} from "./pricing/commercial";
 import { extractActualCost } from "./pricing/provider-cost";
 import { decToString, fromCents as decFromCents } from "./pricing/decimal";
 
@@ -423,54 +431,70 @@ async function recordCallUsage(
   const duration = durationFrom(startedAt, endedAt, numOrNull(call.durationSeconds));
   if (!duration || duration <= 0) return;
   const occurredAt = endedAt ?? startedAt ?? new Date().toISOString();
-  let unitPriceCzk = await postBudgetRateFor(poolQuery, assistant.client_id, "vapi");
 
-  // Cenový engine (migrace 031): dohoda + odhad nákladů + snapshot pravidel
-  // platných v okamžiku události. Když migrace ještě není nasazená (nebo
-  // lookup selže), pokračujeme legacy sazbou – ingest nesmí spadnout na
-  // chybějící cenové tabulce a hovor se musí zúčtovat jako dosud.
-  let pricing: CallPricing | null = null;
-  try {
-    pricing = await resolveCallPricing(message, assistant, duration, occurredAt);
-    if (pricing.unitPriceCzk !== null) unitPriceCzk = pricing.unitPriceCzk;
-  } catch (error) {
-    log.warn("[vapi] cenový engine nedostupný, účtuje se legacy sazba", {
-      callId: callExternalId,
-      error: error instanceof Error ? error.message.slice(0, 200) : "neznámá chyba",
-    });
-    pricing = null;
-  }
-
-  const outcome = await recordBillableUsage(SYSTEM_CTX, {
-    clientId: assistant.client_id,
-    assistantId: assistant.id,
-    service: "vapi",
-    eventType: "voice_minutes",
-    quantity: duration / 60,
-    unit: "minute",
-    occurredAt,
-    externalId: `vapi:call:${callExternalId}`,
-    unitPriceCzk,
-    costCzk: 0,
-    dataOrigin: "production",
-    metadata: { source: "vapi-webhook", callExternalId },
-    tariffId: pricing?.tariffId ?? null,
-    agreementId: pricing?.agreementId ?? null,
-    providerCostCzk: pricing?.providerCostCzk ?? null,
-    pricingSnapshot: pricing?.snapshot ?? null,
-  });
-
-  if (outcome.eventId && pricing) {
+  await withCommercialLock(assistant.client_id, async () => {
+    let unitPriceCzk = await postBudgetRateFor(poolQuery, assistant.client_id, "vapi");
+    let pricing: CallPricing | null = null;
     try {
-      await recordProviderCost(outcome.eventId, callExternalId, pricing, message, occurredAt);
+      pricing = await resolveCallPricing(assistant, duration, occurredAt);
+      if (pricing.unitPriceCzk !== null) unitPriceCzk = pricing.unitPriceCzk;
     } catch (error) {
-      log.warn("[vapi] záznam skutečných nákladů poskytovatele se nezapsal", {
+      log.warn("[vapi] cenový engine nedostupný, účtuje se legacy sazba", {
         callId: callExternalId,
         error: error instanceof Error ? error.message.slice(0, 200) : "neznámá chyba",
       });
+      pricing = null;
     }
-  }
+
+    const outcome = await recordBillableUsage(SYSTEM_CTX, {
+      clientId: assistant.client_id,
+      assistantId: assistant.id,
+      service: "vapi",
+      eventType: "voice_minutes",
+      quantity: duration / 60,
+      unit: "minute",
+      occurredAt,
+      externalId: `vapi:call:${callExternalId}`,
+      unitPriceCzk,
+      costCzk: 0,
+      dataOrigin: "production",
+      metadata: { source: "vapi-webhook", callExternalId },
+      tariffId: pricing?.tariffId ?? null,
+      agreementId: pricing?.agreementId ?? null,
+      providerCostCzk: pricing?.providerCostCzk ?? null,
+      pricingSnapshot: pricing?.snapshot ?? null,
+    });
+
+    if (!outcome.eventId) return;
+    if (pricing) {
+      try {
+        await recordProviderCost(outcome.eventId, callExternalId, pricing, message, occurredAt, assistant);
+      } catch (error) {
+        log.warn("[vapi] záznam skutečných nákladů poskytovatele se nezapsal", {
+          callId: callExternalId,
+          error: error instanceof Error ? error.message.slice(0, 200) : "neznámá chyba",
+        });
+      }
+      try {
+        await applyCommercialOutcome(outcome, pricing, assistant, callExternalId, duration / 60, occurredAt);
+      } catch (error) {
+        log.warn("[vapi] komerční uplatnění (ledger/limity) se nezapsalo", {
+          callId: callExternalId,
+          error: error instanceof Error ? error.message.slice(0, 200) : "neznámá chyba",
+        });
+      }
+    }
+  });
 }
+
+type CallPricingDecision = {
+  chargeCzkCents: number;
+  billableQuantity: number;
+  missingPrice: boolean;
+  prepaid: boolean;
+  cappedByBalance: boolean;
+  cappedBySpending: boolean;
+};
 
 type CallPricing = {
   unitPriceCzk: number | null;
@@ -479,6 +503,8 @@ type CallPricing = {
   providerCostCzk: number | null;
   estimateCzkCents: number | null;
   snapshot: Record<string, unknown>;
+  assessment: CommercialAssessment | null;
+  decision: CallPricingDecision | null;
 };
 
 function pragueDateAndPeriod(occurredAt: string): { date: string; period: string } {
@@ -491,18 +517,7 @@ function pragueDateAndPeriod(occurredAt: string): { date: string; period: string
   return { date, period: date.slice(0, 7) };
 }
 
-/**
- * Vyřeší cenu jednoho hovoru: aktivní dohoda klienta k datu události,
- * řádek tarifu pro hlas, spotřebu v rámci included allowance a odhad
- * variabilních nákladů podle nákladového profilu asistenta.
- * Cena nad limit se aplikuje jen na část množství nad allowance
- * (spotřebu před touto událostí bereme z usage_events tohoto období).
- * Bez dohody nebo bez hlasového řádku vrací `unitPriceCzk: null` –
- * volající pak použije legacy rozpočtovou sazbu, ale odhad nákladů
- * a snapshot se i tak uloží.
- */
 async function resolveCallPricing(
-  _message: VapiMessage,
   assistant: AssistantRow,
   durationSeconds: number,
   occurredAt: string,
@@ -525,109 +540,375 @@ async function resolveCallPricing(
     estimate: {
       profileId: estimate.profileId,
       profileVersion: estimate.profileVersion,
+      assumption: estimate.assumption,
       totalCzkCents: estimate.totalCzkCents,
       lines: estimate.lines,
       errors: estimate.errors,
     },
   };
+  const hasEstimate = estimate.profileId !== null || estimate.assumption !== null;
   const base: CallPricing = {
     unitPriceCzk: null,
     tariffId: null,
     agreementId: null,
-    providerCostCzk: estimate.profileId ? estimate.totalCzkCents / 100 : null,
-    estimateCzkCents: estimate.profileId ? estimate.totalCzkCents : null,
+    providerCostCzk: hasEstimate ? estimate.totalCzkCents / 100 : null,
+    estimateCzkCents: hasEstimate ? estimate.totalCzkCents : null,
     snapshot,
+    assessment: null,
+    decision: null,
   };
 
-  const agreement = await resolveActiveAgreement(poolQuery, assistant.client_id, date);
-  if (!agreement) {
+  const assessment = await assessCommercial(poolQuery, {
+    clientId: assistant.client_id,
+    assistantId: assistant.id,
+    dimension: "voice_minutes",
+    onDate: date,
+  });
+  base.assessment = assessment;
+  snapshot.commercial = {
+    commercialModel: assessment.commercialModel,
+    isPrepaid: assessment.isPrepaid,
+    allowanceMode: assessment.allowanceMode,
+    overageEnabled: assessment.overageEnabled,
+    hardLimitQuantity: assessment.hardLimitQuantity,
+    assistantLimit: assessment.assistantLimit,
+    spendingLimitCents: assessment.spendingLimitCents,
+    balanceCentsBefore: assessment.balanceCents,
+    usedSharedBefore: assessment.usedShared,
+    usedAssistantBefore: assessment.usedAssistant,
+    includedQuantity: assessment.includedQuantity,
+    warningThresholds: assessment.warningThresholds,
+  };
+
+  const agreement = assessment.agreement;
+  if (!agreement && !assessment.isPrepaid) {
     snapshot.pricingModel = "legacy";
     snapshot.reason = "no_active_agreement";
     return base;
   }
 
-  const { tariff, lines, fromSnapshot } = await tariffLinesForAgreement(poolQuery, agreement);
-  const line = lines.find((l) =>
-    ["voice_minutes", "vapi", "voice"].includes(String(l.dimension)),
-  );
-  const overrides = (agreement.overrides ?? {}) as Record<string, Record<string, unknown>>;
-  const override = line
-    ? (overrides[String(line.dimension)] ?? overrides.voice_minutes ?? {})
-    : (overrides.voice_minutes ?? {});
-  const includedQuantity = Number(override.included_quantity ?? line?.included_quantity ?? 0);
-  const discountPercent = Number(agreement.discount_percent ?? 0);
-
-  snapshot.pricingModel = line ? "agreement" : "agreement_no_voice_line";
-  snapshot.agreement = {
-    id: agreement.id,
-    tariffId: agreement.tariff_id,
-    tariffVersion: agreement.tariff_version,
-    discountPercent,
-    fromTariffSnapshot: fromSnapshot,
-  };
+  const line = assessment.line;
+  const tariff = assessment.tariff;
+  snapshot.pricingModel = line ? "agreement" : agreement ? "agreement_no_voice_line" : "legacy_prepaid";
+  if (agreement) {
+    snapshot.agreement = {
+      id: agreement.id,
+      tariffId: agreement.tariff_id,
+      tariffVersion: agreement.tariff_version,
+      discountPercent: assessment.discountPercent,
+      fromTariffSnapshot: assessment.fromTariffSnapshot,
+      allowanceMode: assessment.allowanceMode,
+    };
+    base.tariffId = agreement.tariff_id;
+    base.agreementId = agreement.id;
+  }
   snapshot.tariff = tariff;
   snapshot.tariffLine = line ?? null;
-  snapshot.includedQuantity = includedQuantity;
+  snapshot.includedQuantity = assessment.includedQuantity;
 
-  base.tariffId = agreement.tariff_id;
-  base.agreementId = agreement.id;
-  if (!line) return base;
+  const perAssistant = assessment.allowanceMode === "per_assistant";
+  const scopeUsedBefore = perAssistant ? assessment.usedAssistant : assessment.usedShared;
+  const scopeRemaining = Math.max(0, assessment.includedQuantity - scopeUsedBefore);
+  let hardRemaining = Number.POSITIVE_INFINITY;
+  if (assessment.hardLimitQuantity !== null) {
+    const hardUsed = perAssistant ? assessment.usedAssistant : assessment.usedShared;
+    hardRemaining = Math.min(hardRemaining, Math.max(0, assessment.hardLimitQuantity - hardUsed));
+  }
+  if (assessment.assistantLimit !== null) {
+    hardRemaining = Math.min(
+      hardRemaining,
+      Math.max(0, assessment.assistantLimit - assessment.usedAssistant),
+    );
+  }
+  const freeRemaining = Math.min(scopeRemaining, hardRemaining);
+  const quantityCappedByHardLimit = Math.min(quantityMinutes, hardRemaining);
+  const excessBlockedQuantity = quantityMinutes - quantityCappedByHardLimit;
+  const billableQuantity = Math.max(0, quantityCappedByHardLimit - scopeRemaining);
 
-  const usedRow = await one<{ quantity: string }>(
-    poolQuery,
-    `SELECT coalesce(sum(quantity),0)::text AS quantity FROM usage_events
-      WHERE client_id = $1 AND budget_period = $2 AND service = 'vapi' AND unit = 'minute'`,
-    [assistant.client_id, period],
-  );
-  const usedBefore = Number(usedRow?.quantity ?? 0);
-  const billableQuantity = Math.max(
-    0,
-    usedBefore + quantityMinutes - Math.max(usedBefore, includedQuantity),
-  );
-  snapshot.usedBeforeInPeriod = usedBefore;
+  snapshot.usedBeforeInPeriod = assessment.usedShared;
+  snapshot.scopeUsedBefore = scopeUsedBefore;
+  snapshot.freeRemainingBefore = freeRemaining;
+  snapshot.excessBlockedQuantity = excessBlockedQuantity;
   snapshot.billableQuantity = billableQuantity;
   snapshot.period = period;
 
-  if (billableQuantity <= 0) {
-    base.unitPriceCzk = 0;
-    return base;
+  let chargeCzkCents = 0;
+  let discountedCentsPerUnit: number | null = null;
+  let missingPrice = false;
+  let cappedByBalance = false;
+  let cappedBySpending = false;
+
+  if (billableQuantity > 0) {
+    if (!assessment.overageEnabled) {
+      snapshot.blockReason = "overage_disabled";
+    } else if (!line && agreement) {
+      missingPrice = true;
+      snapshot.blockReason = "missing_voice_line";
+    } else {
+      const priceNative = agreement || line ? assessment.overageUnitPriceNative : await postBudgetRateFor(poolQuery, assistant.client_id, "vapi");
+      const currency = agreement || line ? assessment.unitCurrency : "CZK";
+      if (!agreement && priceNative <= 0) {
+        missingPrice = true;
+        snapshot.blockReason = "missing_legacy_price";
+      } else if (priceNative <= 0) {
+        missingPrice = true;
+        snapshot.blockReason = "missing_overage_price";
+      } else {
+        snapshot.overageUnitPriceNative = priceNative;
+        snapshot.overageCurrency = currency;
+        const converted = await convertAmountToCzkCents(poolQuery, priceNative, currency, date);
+        if (!converted) {
+          missingPrice = true;
+          snapshot.blockReason = "missing_fx";
+          snapshot.pricingErrors = [...(estimate.errors ?? []), `missing_fx:${currency}->CZK`];
+        } else {
+          discountedCentsPerUnit = Math.round((converted.cents * (100 - assessment.discountPercent)) / 100);
+          chargeCzkCents = Math.round(billableQuantity * discountedCentsPerUnit);
+        }
+      }
+    }
   }
 
-  const overageNative = Number(override.unit_price ?? line.overage_unit_price ?? 0);
-  const currency = String(override.currency ?? line.currency ?? tariff?.currency ?? "CZK");
-  snapshot.overageUnitPriceNative = overageNative;
-  snapshot.overageCurrency = currency;
-  const converted = await convertAmountToCzkCents(poolQuery, overageNative, currency, date);
-  if (!converted) {
-    snapshot.pricingErrors = [...(estimate.errors ?? []), `missing_fx:${currency}->CZK`];
-    return base;
+  if (assessment.spendingLimitCents !== null && chargeCzkCents > 0) {
+    const remainingSpend = Math.max(0, assessment.spendingLimitCents - assessment.spentBeforeCents);
+    if (chargeCzkCents > remainingSpend) {
+      chargeCzkCents = remainingSpend;
+      cappedBySpending = true;
+    }
   }
-  const discountedCentsPerUnit = Math.round((converted.cents * (100 - discountPercent)) / 100);
-  // Tržba události je jen nadlimitní množství × cena. `recordBillableUsage`
-  // ale účtuje cenu za celé množství, proto předáváme efektivní jednotkovou
-  // cenu = tržba události / celkové množství. U hovoru, který allowance
-  // jen zčásti překročí, tak část v paušálu zůstane zdarma a zaplatí se
-  // jen přesah – ne celých 60 minut overage sazbou.
-  const revenueCents = Math.round(billableQuantity * discountedCentsPerUnit);
+  if (assessment.isPrepaid && chargeCzkCents > 0) {
+    const reserve = Math.max(assessment.minBalanceCents, assessment.suspensionThresholdCents);
+    const spendable = Math.max(0, assessment.balanceCents - reserve);
+    if (chargeCzkCents > spendable) {
+      chargeCzkCents = spendable;
+      cappedByBalance = true;
+    }
+  }
+
   snapshot.unitPriceCzkCents = discountedCentsPerUnit;
-  snapshot.revenueCzkCents = revenueCents;
-  snapshot.effectiveUnitPriceCzk =
-    quantityMinutes > 0 ? revenueCents / 100 / quantityMinutes : 0;
+  snapshot.revenueCzkCents = chargeCzkCents;
+  snapshot.missingPrice = missingPrice;
+  snapshot.cappedByBalance = cappedByBalance;
+  snapshot.cappedBySpending = cappedBySpending;
+  snapshot.effectiveUnitPriceCzk = quantityMinutes > 0 ? chargeCzkCents / 100 / quantityMinutes : 0;
   base.unitPriceCzk = snapshot.effectiveUnitPriceCzk as number;
+  base.decision = {
+    chargeCzkCents,
+    billableQuantity,
+    missingPrice,
+    prepaid: assessment.isPrepaid,
+    cappedByBalance,
+    cappedBySpending,
+  };
   return base;
 }
 
-/**
- * Uloží odhad a (pokud ho Vapi v end-of-call-report poslalo) skutečný
- * náklad. Rekonsiliace nikdy nepřepočítává účtovanou tržbu – mění jen
- * interní nákladový záznam. Idempotentní přes UNIQUE(usage_event_id).
- */
+async function applyCommercialOutcome(
+  outcome: BudgetOutcome,
+  pricing: CallPricing,
+  assistant: AssistantRow,
+  callExternalId: string,
+  quantityMinutes: number,
+  occurredAt: string,
+): Promise<void> {
+  const assessment = pricing.assessment;
+  if (!assessment || outcome.action === "duplicate") return;
+  const eventId = outcome.eventId!;
+  const amountCents = toCents(outcome.budgetAmount) + toCents(outcome.postBudgetAmount);
+  const { period } = pragueDateAndPeriod(occurredAt);
+  const decision = pricing.decision;
+  const agreement = assessment.agreement;
+
+  const ledgerBase = {
+    clientId: assistant.client_id,
+    assistantId: assistant.id,
+    agreementId: agreement?.id ?? null,
+    tariffId: agreement?.tariff_id ?? null,
+    tariffVersion: agreement?.tariff_version ?? null,
+    usageEventId: eventId,
+    occurredAt,
+    metadata: {
+      callExternalId,
+      quantityMinutes,
+      billableQuantity: decision?.billableQuantity ?? null,
+      missingPrice: decision?.missingPrice ?? false,
+      unbilledCzkCents: decision ? Math.max(0, decision.chargeCzkCents - amountCents) : 0,
+    },
+  };
+  if (amountCents > 0) {
+    await writeLedger(poolQuery, {
+      ...ledgerBase,
+      type: "overage_charge",
+      amountCzk: fromCents(amountCents),
+      idempotencyKey: `usage:${eventId}:charge`,
+    });
+  } else {
+    await writeLedger(poolQuery, {
+      ...ledgerBase,
+      type: "included_usage",
+      amountCzk: 0,
+      idempotencyKey: `usage:${eventId}:charge`,
+    });
+  }
+
+  let balanceAfterCents = assessment.balanceCents;
+  if (assessment.isPrepaid && amountCents > 0) {
+    const deducted = await deductClientCredit(poolQuery, {
+      clientId: assistant.client_id,
+      assistantId: assistant.id,
+      agreementId: agreement?.id ?? null,
+      tariffId: agreement?.tariff_id ?? null,
+      tariffVersion: agreement?.tariff_version ?? null,
+      usageEventId: eventId,
+      amountCents,
+      idempotencyKey: `usage:${eventId}:credit-deduction`,
+      metadata: { billedCzkCents: amountCents, callExternalId },
+    });
+    balanceAfterCents = deducted.balanceAfterCents;
+    const rechargeThreshold =
+      assessment.autoRechargeThresholdCents ?? assessment.suspensionThresholdCents;
+    if (
+      assessment.autoRechargeAmountCents !== null &&
+      balanceAfterCents <= rechargeThreshold
+    ) {
+      const recharged = await addClientCredit(poolQuery, {
+        clientId: assistant.client_id,
+        amountCents: assessment.autoRechargeAmountCents,
+        type: "prepaid_recharge_auto",
+        idempotencyKey: `usage:${eventId}:auto-recharge`,
+        agreementId: agreement?.id ?? null,
+        tariffId: agreement?.tariff_id ?? null,
+        tariffVersion: agreement?.tariff_version ?? null,
+        source: "auto_recharge",
+        metadata: { callExternalId, usageEventId: eventId },
+      });
+      balanceAfterCents = recharged.balanceCents;
+    }
+  }
+
+  const evaluation = evaluateCommercialState(
+    assessment,
+    {
+      usedShared: assessment.usedShared + quantityMinutes,
+      usedAssistant: assessment.usedAssistant + quantityMinutes,
+      spentCents: assessment.spentBeforeCents + amountCents,
+      balanceCents: balanceAfterCents,
+    },
+    { missingPrice: decision?.missingPrice ?? false },
+  );
+
+  const dimension = "voice_minutes";
+  const label = "Hovory";
+  const shouldSuspend = evaluation.state === "LIMIT_REACHED";
+  let finalState = evaluation.state;
+  if (shouldSuspend) {
+    await upsertLimitState(poolQuery, {
+      clientId: assistant.client_id,
+      assistantId: CUSTOMER_SCOPE_ASSISTANT,
+      dimension,
+      period,
+      state: "SUSPENSION_PENDING",
+      percent: evaluation.percent,
+      reason: evaluation.reasons.join(","),
+    });
+    const assistantOnly =
+      evaluation.reasons.length > 0 &&
+      evaluation.reasons.every((r) => r === "assistant_limit_reached");
+    const paused = await pauseAssistantsForLimit(
+      poolQuery,
+      assistant.client_id,
+      assistantOnly ? [assistant.id] : null,
+    );
+    await poolQuery(
+      `INSERT INTO audit_log (actor_user_id, actor_email, action, entity_type, entity_id, client_id, changes)
+       VALUES (NULL, 'system:commercial', 'commercial.limit_suspended', 'client', $1, $1, $2)`,
+      [
+        assistant.client_id,
+        JSON.stringify({
+          period,
+          reasons: evaluation.reasons,
+          paused: paused.paused,
+          remote_pending: paused.remote,
+          callExternalId,
+        }),
+      ],
+    );
+    finalState = "SUSPENDED";
+  }
+
+  const customerState = await upsertLimitState(poolQuery, {
+    clientId: assistant.client_id,
+    assistantId: CUSTOMER_SCOPE_ASSISTANT,
+    dimension,
+    period,
+    state: finalState,
+    percent: evaluation.percent,
+    reason: evaluation.reasons.join(","),
+  });
+  await notifyThresholdCrossings(poolQuery, {
+    clientId: assistant.client_id,
+    dimension,
+    label,
+    percent: evaluation.percent,
+    previousThresholdPercent: customerState.previousThresholdPercent,
+    thresholds: assessment.warningThresholds,
+    notifyCustomer: assessment.notifyCustomer,
+  });
+
+  if (
+    assessment.assistantLimit !== null ||
+    assessment.allowanceMode === "per_assistant" ||
+    shouldSuspend
+  ) {
+    const assistantStateRow = await upsertLimitState(poolQuery, {
+      clientId: assistant.client_id,
+      assistantId: assistant.id,
+      dimension,
+      period,
+      state: finalState,
+      percent: evaluation.percent,
+      reason: evaluation.reasons.join(","),
+    });
+    await notifyThresholdCrossings(poolQuery, {
+      clientId: assistant.client_id,
+      dimension,
+      label,
+      percent: evaluation.percent,
+      previousThresholdPercent: assistantStateRow.previousThresholdPercent,
+      thresholds: assessment.warningThresholds,
+      notifyCustomer: assessment.notifyCustomer,
+    });
+  }
+
+  if (
+    assessment.isPrepaid &&
+    assessment.lowBalanceThresholdCents !== null &&
+    balanceAfterCents <= assessment.lowBalanceThresholdCents &&
+    assessment.balanceCents > assessment.lowBalanceThresholdCents
+  ) {
+    const body = `Předplacený zůstatek klesl na ${fromCents(balanceAfterCents)} Kč.`;
+    await poolQuery(
+      `INSERT INTO notifications (audience, client_id, type, severity, title, body, link)
+       VALUES ('admin',$1,'prepaid_low_balance','warning','Nízký předplacený zůstatek',$2,'/admin/cenovy-engine')`,
+      [assistant.client_id, body],
+    );
+    if (assessment.notifyCustomer) {
+      await poolQuery(
+        `INSERT INTO notifications (audience, client_id, type, severity, title, body, link)
+         VALUES ('client',$1,'prepaid_low_balance','warning','Nízký předplacený zůstatek',$2,'/portal/rozpocet')`,
+        [assistant.client_id, body],
+      );
+    }
+  }
+}
+
 async function recordProviderCost(
   usageEventId: string,
   callExternalId: string,
   pricing: CallPricing,
   message: VapiMessage,
   occurredAt: string,
+  assistant: AssistantRow,
 ): Promise<void> {
   const { date } = pragueDateAndPeriod(occurredAt);
   const actual = extractActualCost("vapi", message as Record<string, unknown>);
@@ -645,7 +926,7 @@ async function recordProviderCost(
   const estimatedCzk =
     pricing.estimateCzkCents !== null ? decToString(decFromCents(pricing.estimateCzkCents)) : null;
 
-  await poolQuery(
+  const records = await poolQuery(
     `INSERT INTO provider_cost_records
        (usage_event_id, provider, external_ref, estimated_czk, actual_amount, actual_currency,
         actual_czk, fx_rate, fx_base, fx_quote, status, source, snapshot)
@@ -673,6 +954,37 @@ async function recordProviderCost(
       JSON.stringify(pricing.snapshot),
     ],
   );
+  void records;
+
+  const assessment = pricing.assessment;
+  const ledgerBase = {
+    clientId: assistant.client_id,
+    assistantId: assistant.id,
+    agreementId: assessment?.agreement?.id ?? null,
+    tariffId: assessment?.agreement?.tariff_id ?? null,
+    tariffVersion: assessment?.agreement?.tariff_version ?? null,
+    usageEventId,
+    occurredAt,
+    source: "ingest",
+  };
+  if (estimatedCzk !== null) {
+    await writeLedger(poolQuery, {
+      ...ledgerBase,
+      type: "provider_cost_estimated",
+      amountCzk: estimatedCzk,
+      idempotencyKey: `usage:${usageEventId}:provider-estimated`,
+      metadata: { callExternalId },
+    }).catch(() => {});
+  }
+  if (actualCzk !== null) {
+    await writeLedger(poolQuery, {
+      ...ledgerBase,
+      type: "provider_cost_actual",
+      amountCzk: actualCzk,
+      idempotencyKey: `usage:${usageEventId}:provider-actual`,
+      metadata: { callExternalId, actualAmount: actual?.amount ?? null, actualCurrency: actual?.currency ?? null },
+    }).catch(() => {});
+  }
 }
 
 /**

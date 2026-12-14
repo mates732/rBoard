@@ -523,3 +523,30 @@ neexistuje – data přijdou jen tehdy, až je integrace doplní.
   Produkční migrace 031 na Dellu zatím neběžela – nasazení vyžaduje
   samostatnou autorizaci. Detaily: `docs/RBOARD_PRICING_ENGINE.md`
   a navazující dokumenty o nákladech, tarifech, kalkulačce a poskytovatelích.
+
+## Komerční vynucování (migrace 032+033, větev feature/commercial-enforcement)
+
+- Nad 031: tvrdé limity, prepaid kredit, append-only `financial_ledger`
+  (rboard_app jen SELECT/INSERT), `usage_limit_states`,
+  `assistant_usage_limits`. Kanonický zůstatek je pořád
+  `clients.credit_balance_czk`; ledger je důkaz, ne zdroj pravdy.
+- Included se spotřebovává před overage. Chybějící cena/FX nebo
+  vypnuté overage nad included = blokace (`missingPrice`), nikdy
+  legacy sazba. Tvrdý limit ořízne účtované množství
+  (`excessBlockedQuantity` ve snapshotu); výdajový strop ořízne částku.
+- Prepaid: účtuje se jen nad rezervu
+  `max(min_balance, suspension_threshold)`; auto-recharge a prahy
+  generují ledger + notifikace. Reaktivace při aktivním limitu = 409.
+- Vynucení běží pod advisory zámkem `commercial:<clientId>`
+  na **vlastním `lockPool`** (`server/db.ts`) – zámek přes auth pool
+  při souběhu pool vyčerpal (držitel potřeboval další spojení).
+- Jen post-call: probíhající/dokončený hovor nelze zastavit zpětně;
+  pre-call autorizace u Vapi není. `hybrid` allowance se dnes
+  vyhodnocuje jako sdílená (klientská) úroveň.
+- Portálový ledger (`GET /portal/commercial/ledger`) nikdy nevrací
+  `provider_cost_*`. Migrace 033 rozšiřuje CHECK
+  `financial_adjustments.kind` o `refund`.
+- Stav: testy 479/479 včetně 26 nových
+  (`tests/commercial-enforcement.test.ts`), oba typechecky, build.
+  Produkce (Dell/Vercel) nedotčena – nasazení 031+032+033 vyžaduje
+  samostatnou autorizaci. Detaily: `docs/RBOARD_COMMERCIAL_ENFORCEMENT.md`.

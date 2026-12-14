@@ -117,6 +117,47 @@ async function pauseForBudget(q: QueryFn, clientId: string) {
   return { paused: paused.map((r) => r.id), remote };
 }
 
+/**
+ * Pozastaví konkrétní asistenty (nebo všechny klienta při `null`) kvůli
+ * komerčnímu limitu. Používá stejný `budget_paused` stav a stejné
+ * vzdálené doručení do Vapi jako rozpočtové pozastavení – asistenti
+ * pozastavení obnoví až explicitní reaktivací po kontrole limitů.
+ */
+export async function pauseAssistantsForLimit(
+  q: QueryFn,
+  clientId: string,
+  assistantIds: string[] | null,
+): Promise<{ paused: string[]; remote: string[] }> {
+  const paused = await q<{ id: string }>(
+    `UPDATE assistants
+        SET status = 'paused', budget_paused = true, budget_paused_at = now()
+      WHERE client_id = $1 AND status = 'active' AND budget_paused = false
+        AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))
+      RETURNING id`,
+    [clientId, assistantIds],
+  );
+  const remote = await requestRemotePause(q, clientId);
+  return { paused: paused.map((r) => r.id), remote };
+}
+
+/** Obnoví pozastavené asistenty a naplánuje obnovení u poskytovatele. */
+export async function resumeAssistantsForLimit(
+  q: QueryFn,
+  clientId: string,
+  assistantIds: string[] | null,
+): Promise<{ resumed: string[]; remote: string[] }> {
+  const resumed = await q<{ id: string }>(
+    `UPDATE assistants
+        SET status = 'active', budget_paused = false, budget_paused_at = NULL
+      WHERE client_id = $1 AND budget_paused = true
+        AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))
+      RETURNING id`,
+    [clientId, assistantIds],
+  );
+  const remote = resumed.length ? await requestRemoteResume(q, clientId) : [];
+  return { resumed: resumed.map((r) => r.id), remote };
+}
+
 /** Souhrn rozpočtu pro jedno období (bez zámku, jen čtení). */
 export async function budgetProfile(q: QueryFn, clientId: string): Promise<BudgetProfile | null> {
   const client = await one<{ monthly_budget_czk: string; post_budget_enabled: boolean }>(

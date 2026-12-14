@@ -16,7 +16,8 @@ import { Router } from "express";
 import { z } from "zod";
 import { one, withTenant, type QueryFn } from "../db";
 import { requireAdmin, requireClient, type SessionUser } from "../auth";
-import { budgetProfile } from "../budget";
+import { budgetProfile, pauseAssistantsForLimit, resumeAssistantsForLimit } from "../budget";
+import { randomUUID } from "node:crypto";
 import { fromCents, toCents } from "../money";
 import { dec, decToNumber, decToString, fromCents as decFromCents } from "../pricing/decimal";
 import {
@@ -53,6 +54,18 @@ import {
   updateComponent,
   updateTariff,
 } from "../pricing/service";
+import {
+  CUSTOMER_SCOPE_ASSISTANT,
+  addClientCredit,
+  assessCommercial,
+  deductClientCredit,
+  dimensionUsage,
+  evaluateCommercialState,
+  ledgerKeyExists,
+  upsertLimitState,
+  withCommercialLock,
+  writeLedger,
+} from "../pricing/commercial";
 
 const adminCtx = (user: SessionUser) => ({ userId: user.id, role: "admin" as const, clientId: null });
 
@@ -629,6 +642,8 @@ const tariffLineSchema = z.object({
   includedQuantity: moneyInput.optional(),
   overageUnitPrice: moneyInput.optional(),
   currency: z.enum(["CZK", "USD", "EUR"]).nullable().optional(),
+  overageEnabled: z.boolean().nullable().optional(),
+  hardLimitQuantity: moneyInput.nullable().optional(),
 });
 
 const tariffSchema = z.object({
@@ -647,6 +662,9 @@ const tariffSchema = z.object({
   validFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   validTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
+  overageEnabled: z.boolean().optional(),
+  hardLimitEnabled: z.boolean().optional(),
+  spendingLimitCzk: moneyInput.nullable().optional(),
   lines: z.array(tariffLineSchema).optional(),
 });
 
@@ -657,6 +675,7 @@ pricingAdminRouter.get("/tariffs", async (req, res) => {
       `SELECT t.id, t.code, t.name, t.description, t.commercial_model, t.currency, t.status,
               t.monthly_fee, t.setup_fee, t.included_assistants, t.extra_assistant_fee,
               t.billing_frequency, t.min_duration_months, t.valid_from, t.valid_to, t.metadata, t.version,
+              t.overage_enabled, t.hard_limit_enabled, t.spending_limit_czk,
               (SELECT count(*) FROM customer_agreements a WHERE a.tariff_id = t.id AND a.status = 'active') AS active_agreements
          FROM tariffs t ORDER BY t.name`,
     );
@@ -739,12 +758,17 @@ pricingAdminRouter.post("/tariffs/:id/duplicate", async (req, res) => {
       validFrom: (t.valid_from as string) ?? null,
       validTo: (t.valid_to as string) ?? null,
       metadata: (t.metadata as Record<string, unknown>) ?? {},
+      overageEnabled: t.overage_enabled === null || t.overage_enabled === undefined ? undefined : Boolean(t.overage_enabled),
+      hardLimitEnabled: Boolean(t.hard_limit_enabled),
+      spendingLimitCzk: (t.spending_limit_czk as string) ?? null,
       lines: source.lines.map((l) => ({
         dimension: String(l.dimension),
         unit: String(l.unit),
         includedQuantity: String(l.included_quantity),
         overageUnitPrice: String(l.overage_unit_price),
         currency: (l.currency as string) ?? null,
+        overageEnabled: (l.overage_enabled as boolean | null) ?? null,
+        hardLimitQuantity: (l.hard_limit_quantity as string) ?? null,
       })),
     });
     await audit(q, user, "pricing.tariff_duplicated", "tariff", String(full!.tariff.id), null, { from: req.params.id });
@@ -765,7 +789,9 @@ pricingAdminRouter.get("/agreements", async (req, res) => {
     const rows = await q<Record<string, unknown>>(
       `SELECT a.id, a.client_id, c.company_name, a.tariff_id, t.name AS tariff_name, t.code AS tariff_code,
               a.tariff_version, a.status, a.effective_from, a.expires_at,
-              a.custom_monthly_fee, a.discount_percent, a.spending_limit_czk, a.overrides, a.notes, a.version
+              a.custom_monthly_fee, a.discount_percent, a.spending_limit_czk, a.overrides, a.notes, a.version,
+              a.allowance_mode, a.min_balance_czk, a.suspension_threshold_czk, a.auto_recharge_amount_czk,
+              a.auto_recharge_threshold_czk, a.low_balance_threshold_czk, a.notify_customer_on_limit, a.warning_thresholds
          FROM customer_agreements a
          JOIN clients c ON c.id = a.client_id
          JOIN tariffs t ON t.id = a.tariff_id
@@ -788,6 +814,14 @@ const agreementSchema = z.object({
   spendingLimitCzk: moneyInput.nullable().optional(),
   overrides: z.record(z.string(), z.unknown()).optional(),
   notes: z.string().max(2000).optional(),
+  allowanceMode: z.enum(["shared", "per_assistant", "hybrid"]).optional(),
+  minBalanceCzk: moneyInput.optional(),
+  suspensionThresholdCzk: moneyInput.optional(),
+  autoRechargeAmountCzk: moneyInput.nullable().optional(),
+  autoRechargeThresholdCzk: moneyInput.nullable().optional(),
+  lowBalanceThresholdCzk: moneyInput.nullable().optional(),
+  notifyCustomerOnLimit: z.boolean().optional(),
+  warningThresholds: z.array(z.number().min(1).max(100)).max(10).optional(),
 });
 
 pricingAdminRouter.post("/agreements", async (req, res) => {
@@ -1046,7 +1080,7 @@ pricingAdminRouter.post("/adjustments", async (req, res) => {
       clientId: z.string().uuid(),
       usageEventId: z.string().uuid().nullable().optional(),
       assistantId: z.string().uuid().nullable().optional(),
-      kind: z.enum(["credit", "debit", "waiver", "correction"]),
+      kind: z.enum(["credit", "debit", "waiver", "correction", "refund"]),
       amountCzk: z.union([z.number(), z.string().regex(/^-?\d+(\.\d+)?$/)]),
       reason: z.string().trim().min(1).max(1000),
     })
@@ -1071,9 +1105,459 @@ pricingAdminRouter.post("/adjustments", async (req, res) => {
       kind: parsed.data.kind,
       amountCzk: String(parsed.data.amountCzk),
     });
+    const amountCents = Math.abs(toCents(parsed.data.amountCzk));
+    const base = {
+      clientId: parsed.data.clientId,
+      assistantId: parsed.data.assistantId ?? null,
+      usageEventId: parsed.data.usageEventId ?? null,
+      createdBy: user.id,
+      source: "adjustment",
+      metadata: { adjustmentId: String(rows[0].id), kind: parsed.data.kind, reason: parsed.data.reason },
+    };
+    if (parsed.data.kind === "credit" || parsed.data.kind === "refund") {
+      await addClientCredit(q, {
+        ...base,
+        amountCents,
+        type: parsed.data.kind === "refund" ? "refund" : "adjustment_credit",
+        idempotencyKey: `adjustment:${String(rows[0].id)}:credit`,
+      });
+    } else if (parsed.data.kind === "debit") {
+      await deductClientCredit(q, {
+        ...base,
+        amountCents,
+        idempotencyKey: `adjustment:${String(rows[0].id)}:debit`,
+      });
+    } else if (parsed.data.kind === "waiver") {
+      await writeLedger(q, {
+        ...base,
+        type: "waiver",
+        amountCzk: fromCents(amountCents),
+        idempotencyKey: `adjustment:${String(rows[0].id)}:waiver`,
+      });
+    } else {
+      await writeLedger(q, {
+        ...base,
+        type: "correction",
+        amountCzk: String(parsed.data.amountCzk),
+        idempotencyKey: `adjustment:${String(rows[0].id)}:correction`,
+      });
+    }
     return rows[0];
   });
   res.status(201).json({ adjustment: created });
+});
+
+/* ------------------------------------------------------------------ */
+/* Komerční enforcement: limity asistentů, ledger, kredit, reaktivace */
+/* ------------------------------------------------------------------ */
+
+pricingAdminRouter.get("/assistant-limits", async (req, res) => {
+  const user = req.user!;
+  const clientId = typeof req.query.client_id === "string" && req.query.client_id ? req.query.client_id : null;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT l.id, l.assistant_id, a.name AS assistant_name, l.client_id, c.company_name,
+              l.dimension, l.monthly_limit, l.spending_limit_czk, l.created_at, l.updated_at
+         FROM assistant_usage_limits l
+         JOIN assistants a ON a.id = l.assistant_id
+         JOIN clients c ON c.id = l.client_id
+        WHERE ($1::uuid IS NULL OR l.client_id = $1)
+        ORDER BY c.company_name, a.name, l.dimension`,
+      [clientId],
+    );
+    return rows;
+  });
+  res.json({ limits: data });
+});
+
+pricingAdminRouter.put("/assistant-limits/:assistantId", async (req, res) => {
+  const parsed = z
+    .object({
+      dimension: z.string().trim().min(1).max(80).default("voice_minutes"),
+      monthlyLimit: moneyInput,
+      spendingLimitCzk: moneyInput.nullable().optional(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný limit asistenta." });
+  const user = req.user!;
+  const saved = await withTenant(adminCtx(user), async (q) => {
+    const assistant = await one<{ id: string; client_id: string }>(
+      q,
+      `SELECT id, client_id FROM assistants WHERE id = $1`,
+      [req.params.assistantId],
+    );
+    if (!assistant) return null;
+    const rows = await q<Record<string, unknown>>(
+      `INSERT INTO assistant_usage_limits
+         (assistant_id, client_id, dimension, monthly_limit, spending_limit_czk, created_by, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,now())
+       ON CONFLICT (assistant_id, dimension) DO UPDATE SET
+         monthly_limit = EXCLUDED.monthly_limit,
+         spending_limit_czk = EXCLUDED.spending_limit_czk,
+         updated_at = now()
+       RETURNING id, assistant_id, client_id, dimension, monthly_limit, spending_limit_czk`,
+      [
+        assistant.id,
+        assistant.client_id,
+        parsed.data.dimension,
+        String(parsed.data.monthlyLimit),
+        parsed.data.spendingLimitCzk === undefined || parsed.data.spendingLimitCzk === null
+          ? null
+          : String(parsed.data.spendingLimitCzk),
+        user.id,
+      ],
+    );
+    await audit(q, user, "pricing.assistant_limit_set", "assistant_usage_limit", String(rows[0].id), assistant.client_id, {
+      assistantId: assistant.id,
+      dimension: parsed.data.dimension,
+      monthlyLimit: String(parsed.data.monthlyLimit),
+    });
+    return rows[0];
+  });
+  if (!saved) return res.status(404).json({ error: "Asistent nenalezen." });
+  res.json({ limit: saved });
+});
+
+pricingAdminRouter.delete("/assistant-limits/:id", async (req, res) => {
+  const user = req.user!;
+  const deleted = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<{ id: string; client_id: string }>(
+      `DELETE FROM assistant_usage_limits WHERE id = $1 RETURNING id, client_id`,
+      [req.params.id],
+    );
+    if (rows[0]) {
+      await audit(q, user, "pricing.assistant_limit_deleted", "assistant_usage_limit", rows[0].id, rows[0].client_id, {});
+    }
+    return rows[0] ?? null;
+  });
+  if (!deleted) return res.status(404).json({ error: "Limit nenalezen." });
+  res.json({ deleted: true });
+});
+
+pricingAdminRouter.get("/ledger", async (req, res) => {
+  const user = req.user!;
+  const clientId = typeof req.query.client_id === "string" && req.query.client_id ? req.query.client_id : null;
+  const type = typeof req.query.type === "string" && req.query.type ? req.query.type : null;
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 100) || 100));
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT id, client_id, assistant_id, agreement_id, tariff_id, tariff_version, usage_event_id,
+              type, amount_czk, currency, idempotency_key, metadata, occurred_at, created_at, source
+         FROM financial_ledger
+        WHERE ($1::uuid IS NULL OR client_id = $1) AND ($2::text IS NULL OR type = $2)
+        ORDER BY occurred_at DESC, created_at DESC LIMIT $3`,
+      [clientId, type, limit],
+    );
+    return rows;
+  });
+  res.json({ entries: data });
+});
+
+pricingAdminRouter.get("/enforcement-states", async (req, res) => {
+  const user = req.user!;
+  const clientId = typeof req.query.client_id === "string" && req.query.client_id ? req.query.client_id : null;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT id, client_id, assistant_id, dimension, period, state, percent, threshold_percent, reason, updated_at
+         FROM usage_limit_states
+        WHERE ($1::uuid IS NULL OR client_id = $1)
+        ORDER BY updated_at DESC LIMIT 200`,
+      [clientId],
+    );
+    return rows;
+  });
+  res.json({ states: data });
+});
+
+pricingAdminRouter.get("/clients/:clientId/financial-overview", async (req, res) => {
+  const user = req.user!;
+  const clientId = req.params.clientId;
+  const data = await withTenant(adminCtx(user), async (q) => {
+    const client = await one<Record<string, unknown>>(
+      q,
+      `SELECT id, company_name, billing_model, credit_balance_czk, monthly_budget_czk,
+              post_budget_enabled, status, created_at
+         FROM clients WHERE id = $1`,
+      [clientId],
+    );
+    if (!client) return null;
+    const today = new Date().toISOString().slice(0, 10);
+    const period = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Prague", year: "numeric", month: "2-digit" }).format(new Date());
+    const agreement = await resolveActiveAgreement(q, clientId, today);
+    let tariff: Record<string, unknown> | null = null;
+    let lines: Record<string, unknown>[] = [];
+    if (agreement) {
+      const resolved = await tariffLinesForAgreement(q, agreement);
+      tariff = resolved.tariff;
+      lines = resolved.lines;
+    }
+    const dimensions = ["voice_minutes", "sms", "whatsapp_messages", "email"].map((dimension) => {
+      const u = dimensionUsage(dimension);
+      return { dimension, service: u.service, unit: u.unit, label: u.label };
+    });
+    const usageByDimension = [];
+    for (const d of dimensions) {
+      const row = await one<{ quantity: string; amount: string; events: string }>(
+        q,
+        `SELECT coalesce(sum(quantity),0)::text AS quantity, coalesce(sum(amount_czk),0)::text AS amount, count(*)::text AS events
+           FROM usage_events WHERE client_id = $1 AND budget_period = $2 AND service = $3 AND unit = $4`,
+        [clientId, period, d.service, d.unit],
+      );
+      usageByDimension.push({ ...d, quantity: Number(row?.quantity ?? 0), amountCzk: Number(row?.amount ?? 0), events: Number(row?.events ?? 0) });
+    }
+    const assistants = await q<Record<string, unknown>>(
+      `SELECT a.id, a.name, a.status, a.budget_paused,
+              coalesce(sum(u.quantity) FILTER (WHERE u.service = 'vapi'),0)::text AS voice_quantity,
+              coalesce(sum(u.amount_czk),0)::text AS amount_czk
+         FROM assistants a
+         LEFT JOIN usage_events u ON u.assistant_id = a.id AND u.budget_period = $2
+        WHERE a.client_id = $1
+        GROUP BY a.id ORDER BY a.name`,
+      [clientId, period],
+    );
+    const providerTotals = await one<{ estimated: string; actual: string }>(
+      q,
+      `SELECT coalesce(sum(coalesce(pcr.estimated_czk, u.provider_cost_czk, u.cost_czk, 0)),0)::text AS estimated,
+              coalesce(sum(pcr.actual_czk),0)::text AS actual
+         FROM usage_events u
+         LEFT JOIN provider_cost_records pcr ON pcr.usage_event_id = u.id
+        WHERE u.client_id = $1 AND u.budget_period = $2`,
+      [clientId, period],
+    );
+    const states = await q<Record<string, unknown>>(
+      `SELECT assistant_id, dimension, state, percent, reason, updated_at
+         FROM usage_limit_states WHERE client_id = $1 AND period = $2 ORDER BY dimension, assistant_id`,
+      [clientId, period],
+    );
+    const limits = await q<Record<string, unknown>>(
+      `SELECT id, assistant_id, dimension, monthly_limit, spending_limit_czk
+         FROM assistant_usage_limits WHERE client_id = $1 ORDER BY dimension`,
+      [clientId],
+    );
+    const ledger = await q<Record<string, unknown>>(
+      `SELECT id, type, amount_czk, currency, usage_event_id, assistant_id, occurred_at, source, metadata
+         FROM financial_ledger WHERE client_id = $1 ORDER BY occurred_at DESC LIMIT 30`,
+      [clientId],
+    );
+    return {
+      client: { ...client, credit_balance_czk: Number(client.credit_balance_czk) },
+      period,
+      agreement,
+      tariff,
+      tariffLines: lines,
+      usageByDimension,
+      assistants: assistants.map((a) => ({ ...a, voice_quantity: Number(a.voice_quantity), amount_czk: Number(a.amount_czk) })),
+      providerCosts: {
+        estimatedCzk: Number(providerTotals?.estimated ?? 0),
+        actualCzk: Number(providerTotals?.actual ?? 0),
+      },
+      states,
+      assistantLimits: limits,
+      ledger,
+      prepaidBalanceCzk: Number(client.credit_balance_czk),
+    };
+  });
+  if (!data) return res.status(404).json({ error: "Klient nenalezen." });
+  res.json(data);
+});
+
+const creditBodySchema = z.object({
+  amountCzk: z.union([z.number().positive(), z.string().regex(/^\d+(\.\d+)?$/)]),
+  currency: z.enum(["CZK"]).optional(),
+  reason: z.string().trim().max(500).optional(),
+  idempotencyKey: z.string().trim().min(8).max(200).optional(),
+});
+
+pricingAdminRouter.post("/clients/:clientId/credit", async (req, res) => {
+  const parsed = creditBodySchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatná částka kreditu." });
+  const user = req.user!;
+  const clientId = req.params.clientId;
+  const amountCents = toCents(parsed.data.amountCzk);
+  if (amountCents <= 0) return res.status(400).json({ error: "Částka musí být větší než 0." });
+  const key = parsed.data.idempotencyKey ?? `manual-credit-${randomUUID()}`;
+  try {
+    const result = await withCommercialLock(clientId, () =>
+      withTenant(adminCtx(user), async (q) => {
+        const exists = await one(q, `SELECT id FROM clients WHERE id = $1`, [clientId]);
+        if (!exists) return null;
+        const credit = await addClientCredit(q, {
+          clientId,
+          amountCents,
+          type: "credit_addition",
+          idempotencyKey: key,
+          actorUserId: user.id,
+          source: "admin",
+          metadata: { reason: parsed.data.reason ?? "" },
+        });
+        if (!credit.duplicate) {
+          await audit(q, user, "pricing.credit_added", "client", clientId, clientId, {
+            amountCzk: fromCents(amountCents),
+            balanceAfterCzk: fromCents(credit.balanceCents),
+            idempotencyKey: key,
+          });
+        }
+        return credit;
+      }),
+    );
+    if (!result) return res.status(404).json({ error: "Klient nenalezen." });
+    res.status(result.duplicate ? 200 : 201).json({
+      balanceCzk: fromCents(result.balanceCents),
+      duplicate: result.duplicate,
+    });
+  } catch {
+    res.status(500).json({ error: "Kredit se nepodařilo připsat." });
+  }
+});
+
+pricingAdminRouter.post("/clients/:clientId/subscription-charge", async (req, res) => {
+  const parsed = z
+    .object({
+      amountCzk: z.union([z.number().nonnegative(), z.string().regex(/^\d+(\.\d+)?$/)]).optional(),
+      reason: z.string().trim().max(500).optional(),
+      idempotencyKey: z.string().trim().min(8).max(200).optional(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný požadavek." });
+  const user = req.user!;
+  const clientId = req.params.clientId;
+  const key = parsed.data.idempotencyKey ?? `subscription-${randomUUID()}`;
+  const result = await withCommercialLock(clientId, () =>
+    withTenant(adminCtx(user), async (q) => {
+      const client = await one<{ id: string }>(q, `SELECT id FROM clients WHERE id = $1`, [clientId]);
+      if (!client) return null;
+      if (await ledgerKeyExists(q, `${key}:charge`)) {
+        return { duplicate: true, amountCents: 0, balanceCents: 0 };
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      const agreement = await resolveActiveAgreement(q, clientId, today);
+      const { tariff } = agreement ? await tariffLinesForAgreement(q, agreement) : { tariff: null };
+      const amountCents =
+        parsed.data.amountCzk !== undefined
+          ? toCents(parsed.data.amountCzk)
+          : toCents(
+              Number(agreement?.custom_monthly_fee ?? tariff?.monthly_fee ?? 0),
+            );
+      const isPrepaid = String(tariff?.commercial_model ?? "") === "prepaid";
+      await writeLedger(q, {
+        clientId,
+        agreementId: agreement?.id ?? null,
+        tariffId: agreement?.tariff_id ?? null,
+        tariffVersion: agreement?.tariff_version ?? null,
+        type: "subscription_charge",
+        amountCzk: fromCents(amountCents),
+        idempotencyKey: `${key}:charge`,
+        metadata: { reason: parsed.data.reason ?? "" },
+        createdBy: user.id,
+        source: "admin",
+      });
+      let balanceCents = 0;
+      if (isPrepaid && amountCents > 0) {
+        const deducted = await deductClientCredit(q, {
+          clientId,
+          amountCents,
+          idempotencyKey: `${key}:deduct`,
+          agreementId: agreement?.id ?? null,
+          tariffId: agreement?.tariff_id ?? null,
+          tariffVersion: agreement?.tariff_version ?? null,
+          metadata: { reason: parsed.data.reason ?? "", subscriptionChargeKey: key },
+        });
+        balanceCents = deducted.balanceAfterCents;
+      }
+      await audit(q, user, "pricing.subscription_charged", "client", clientId, clientId, {
+        amountCzk: fromCents(amountCents),
+        prepaid: isPrepaid,
+      });
+      return { duplicate: false, amountCents, balanceCents };
+    }),
+  );
+  if (!result) return res.status(404).json({ error: "Klient nenalezen." });
+  res.status(result.duplicate ? 200 : 201).json({
+    amountCzk: fromCents(result.amountCents),
+    balanceCzk: fromCents(result.balanceCents),
+    duplicate: result.duplicate,
+  });
+});
+
+pricingAdminRouter.post("/assistants/:assistantId/suspend", async (req, res) => {
+  const parsed = z.object({ reason: z.string().trim().max(500).optional() }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: "Neplatný důvod pozastavení." });
+  const user = req.user!;
+  const result = await withTenant(adminCtx(user), async (q) => {
+    const assistant = await one<{ id: string; client_id: string; name: string }>(
+      q,
+      `SELECT id, client_id, name FROM assistants WHERE id = $1`,
+      [req.params.assistantId],
+    );
+    if (!assistant) return null;
+    const paused = await pauseAssistantsForLimit(q, assistant.client_id, [assistant.id]);
+    const period = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Prague", year: "numeric", month: "2-digit" }).format(new Date());
+    await upsertLimitState(q, {
+      clientId: assistant.client_id,
+      assistantId: assistant.id,
+      dimension: "voice_minutes",
+      period,
+      state: "MANUAL_OVERRIDE",
+      percent: 0,
+      reason: parsed.data.reason ?? "manual_suspend",
+    });
+    await audit(q, user, "pricing.assistant_suspended_manual", "assistant", assistant.id, assistant.client_id, {
+      reason: parsed.data.reason ?? "",
+      paused: paused.paused,
+    });
+    return { assistantId: assistant.id, paused: paused.paused, remote: paused.remote };
+  });
+  if (!result) return res.status(404).json({ error: "Asistent nenalezen." });
+  res.json(result);
+});
+
+pricingAdminRouter.post("/assistants/:assistantId/reactivate", async (req, res) => {
+  const user = req.user!;
+  const outcome = await withTenant(adminCtx(user), async (q) => {
+    const assistant = await one<{ id: string; client_id: string; name: string }>(
+      q,
+      `SELECT id, client_id, name FROM assistants WHERE id = $1 FOR UPDATE`,
+      [req.params.assistantId],
+    );
+    if (!assistant) return { status: 404 as const };
+    const today = new Date().toISOString().slice(0, 10);
+    const assessment = await assessCommercial(q, {
+      clientId: assistant.client_id,
+      assistantId: assistant.id,
+      dimension: "voice_minutes",
+      onDate: today,
+    });
+    const evaluation = evaluateCommercialState(assessment, {
+      usedShared: assessment.usedShared,
+      usedAssistant: assessment.usedAssistant,
+      spentCents: assessment.spentBeforeCents,
+      balanceCents: assessment.balanceCents,
+    });
+    if (evaluation.state === "LIMIT_REACHED") {
+      return { status: 409 as const, body: { error: "Limit stále platí – reaktivace není možná.", state: evaluation.state, reasons: evaluation.reasons } };
+    }
+    const resumed = await resumeAssistantsForLimit(q, assistant.client_id, [assistant.id]);
+    const period = today.slice(0, 7);
+    await upsertLimitState(q, {
+      clientId: assistant.client_id,
+      assistantId: assistant.id,
+      dimension: "voice_minutes",
+      period,
+      state: evaluation.state === "WARNING" ? "WARNING" : "ACTIVE",
+      percent: evaluation.percent,
+      reason: "reactivated_after_limit_check",
+      resetThreshold: true,
+    });
+    await audit(q, user, "pricing.assistant_reactivated", "assistant", assistant.id, assistant.client_id, {
+      resumed: resumed.resumed,
+      evaluationState: evaluation.state,
+      percent: evaluation.percent,
+    });
+    return { status: 200 as const, body: { assistantId: assistant.id, resumed: resumed.resumed, remote: resumed.remote, state: evaluation.state } };
+  });
+  if (outcome.status === 404) return res.status(404).json({ error: "Asistent nenalezen." });
+  if (outcome.status === 409) return res.status(409).json(outcome.body);
+  return res.json(outcome.body);
 });
 
 /* ------------------------------------------------------------------ */
@@ -1110,6 +1594,9 @@ pricingPortalRouter.get("/", async (req, res) => {
         lines: [],
         budget,
         prepaidBalanceCzk: credit ? Number(credit.credit_balance_czk) : 0,
+        creditBalanceCzk: credit ? Number(credit.credit_balance_czk) : 0,
+        thresholds: null,
+        enforcement: null,
       };
     }
     const { tariff, lines } = await tariffLinesForAgreement(q, agreement);
@@ -1126,6 +1613,12 @@ pricingPortalRouter.get("/", async (req, res) => {
         : usedRows.find((r) => r.service === dimension);
       return row ? Number(row.quantity) : 0;
     };
+    const enforcementState = await one<{ state: string; percent: string; reason: string }>(
+      q,
+      `SELECT state, percent::text AS percent, reason FROM usage_limit_states
+        WHERE client_id = $1 AND assistant_id = $2 AND dimension = 'voice_minutes' AND period = $3`,
+      [clientId, CUSTOMER_SCOPE_ASSISTANT, period],
+    );
     const overrides = agreement.overrides ?? {};
     const commercialLines = lines.map((l) => {
       const dimension = String(l.dimension);
@@ -1141,6 +1634,18 @@ pricingPortalRouter.get("/", async (req, res) => {
         remainingQuantity: Math.max(0, included - used),
         overageUnitPrice: override.unit_price !== undefined ? Number(override.unit_price) : Number(l.overage_unit_price ?? 0),
         currency: String(l.currency ?? tariff?.currency ?? "CZK"),
+        hardLimitQuantity:
+          l.hard_limit_quantity === null || l.hard_limit_quantity === undefined
+            ? null
+            : Number(l.hard_limit_quantity),
+        overageEnabled:
+          override.overage_enabled !== undefined
+            ? Boolean(override.overage_enabled)
+            : l.overage_enabled !== null && l.overage_enabled !== undefined
+              ? Boolean(l.overage_enabled)
+              : tariff?.overage_enabled !== null && tariff?.overage_enabled !== undefined
+                ? Boolean(tariff.overage_enabled)
+                : true,
       };
     });
     return {
@@ -1159,9 +1664,45 @@ pricingPortalRouter.get("/", async (req, res) => {
       lines: commercialLines,
       budget,
       prepaidBalanceCzk: credit ? Number(credit.credit_balance_czk) : 0,
+      creditBalanceCzk: credit ? Number(credit.credit_balance_czk) : 0,
+      thresholds: {
+        minBalanceCzk: Number(agreement.min_balance_czk ?? 0),
+        suspensionThresholdCzk: Number(agreement.suspension_threshold_czk ?? 0),
+        lowBalanceThresholdCzk:
+          agreement.low_balance_threshold_czk === null || agreement.low_balance_threshold_czk === undefined
+            ? null
+            : Number(agreement.low_balance_threshold_czk),
+      },
+      enforcement: enforcementState,
     };
   });
   res.json(data);
+});
+
+pricingPortalRouter.get("/ledger", async (req, res) => {
+  const user = req.user!;
+  const clientId = user.clientId;
+  if (!clientId) return res.status(403).json({ error: "Chybí kontext klienta." });
+  const ctx = { userId: user.id, role: "client" as const, clientId };
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 100) || 100));
+  const entries = await withTenant(ctx, async (q) => {
+    const rows = await q<Record<string, unknown>>(
+      `SELECT id, type, amount_czk, currency, usage_event_id, assistant_id, occurred_at, metadata
+         FROM financial_ledger
+        WHERE client_id = $1 AND type NOT IN ('provider_cost_estimated','provider_cost_actual')
+        ORDER BY occurred_at DESC LIMIT $2`,
+      [clientId, limit],
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      type: r.type,
+      amountCzk: Number(r.amount_czk),
+      currency: String(r.currency),
+      usageEventId: r.usage_event_id,
+      occurredAt: r.occurred_at,
+    }));
+  });
+  res.json({ entries });
 });
 
 // Referenční importy pro stromové otestování typů (fx helpery se používají

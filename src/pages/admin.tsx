@@ -22,6 +22,7 @@ import {
   dateCz,
   dateTimeCz,
   duration,
+  idempotencyKey,
   num,
   relative,
   useApi,
@@ -35,6 +36,7 @@ import {
 import { AssistantEditModal, BudgetBar, BudgetPanel, BudgetRatesModal, PostBudgetBadge, SyncBadge, Switch } from "../components/budget";
 import { AssistantCreateModal } from "../components/assistant";
 import { ClientFeatures } from "../components/client-features";
+import { ClientFinancialPanel, CommercialFields, createCommercialTariffAgreement, defaultCommercial, isPrepaidModel, tariffModelFor, type CommercialForm } from "./commercial-client";
 import {
   BarChart,
   Card,
@@ -830,6 +832,7 @@ export function AdminClientDetail() {
 
       {tab === "finance" && (
         <div className="stack">
+          <ClientFinancialPanel clientId={c.id} />
           <div className="grid grid-3">
             <Card><div className="kpi-label">Uhrazeno celkem</div><div className="kpi-value" style={{ marginTop: 8 }}>{czk(data.finance.paidTotal)}</div></Card>
             <Card><div className="kpi-label">Neuhrazeno</div><div className="kpi-value" style={{ marginTop: 8 }}>{czk(data.finance.outstanding)}</div></Card>
@@ -967,6 +970,10 @@ function CreateClientModal({ onClose, onCreated }: { onClose: () => void; onCrea
   const setAssistantField = (key: keyof typeof assistant, value: string) =>
     setAssistant((prev) => ({ ...prev, [key]: value }));
 
+  const [commercial, setCommercial] = useState<CommercialForm>(defaultCommercial);
+  const patchCommercial = (patch: Partial<CommercialForm>) =>
+    setCommercial((prev) => ({ ...prev, ...patch }));
+
   // Předvyplnit jen jednou – uživatelův zásah se nesmí přepsat.
   useEffect(() => {
     if (!defaults.data || touched) return;
@@ -1023,10 +1030,16 @@ function CreateClientModal({ onClose, onCreated }: { onClose: () => void; onCrea
             effectiveRates.filter((r) => r.custom).map((r) => [r.service, r.value]),
           )
         : undefined;
-      await api("/admin/clients", {
+      const created = await api<{ client: { id: string } }>("/admin/clients", {
         method: "POST",
         body: JSON.stringify({
           ...form,
+          ...(commercial.enabled
+            ? {
+                billing_model: isPrepaidModel(commercial.model) ? "prepaid" : "subscription",
+                credit_balance_czk: 0,
+              }
+            : {}),
           // Vynechané pole = backend převezme globální výchozí hodnotu.
           ...(budgetInherit ? {} : { monthly_budget_czk: budgetCzk }),
           ...(postInherit ? {} : { post_budget_enabled: postBudget }),
@@ -1045,6 +1058,30 @@ function CreateClientModal({ onClose, onCreated }: { onClose: () => void; onCrea
             : {}),
         }),
       });
+      if (commercial.enabled) {
+        try {
+          await createCommercialTariffAgreement(created.client.id, commercial, {
+            name: form.company_name,
+            monthlyFee: form.monthly_fee_czk,
+            includedMinutes: form.included_minutes,
+            overagePrice: form.overage_rate_czk,
+          });
+          if (isPrepaidModel(commercial.model) && Number(form.credit_balance_czk) > 0) {
+            await api(`/admin/pricing/clients/${created.client.id}/credit`, {
+              method: "POST",
+              body: JSON.stringify({
+                amountCzk: form.credit_balance_czk,
+                idempotencyKey: idempotencyKey(),
+                reason: "počáteční kredit",
+              }),
+            });
+          }
+        } catch (cerr) {
+          setError(`Klient byl vytvořen, ale komerční nastavení se nedokončilo: ${cerr instanceof Error ? cerr.message : "neznámá chyba"}. Tarif a dohodu lze nastavit v detailu klienta.`);
+          onCreated();
+          return;
+        }
+      }
       onCreated();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Vytvoření se nezdařilo.");
@@ -1099,6 +1136,11 @@ function CreateClientModal({ onClose, onCreated }: { onClose: () => void; onCrea
           <div className="field"><label>Zahrnuté minuty</label><input className="input" type="number" min={0} value={form.included_minutes} onChange={(e) => set("included_minutes", Number(e.target.value))} /></div>
           <div className="field"><label>Nadlimitní sazba (Kč/min)</label><input className="input" type="number" min={0} step="0.1" value={form.overage_rate_czk} onChange={(e) => set("overage_rate_czk", Number(e.target.value))} /></div>
           <div className="field"><label>Počáteční kredit (Kč)</label><input className="input" type="number" min={0} value={form.credit_balance_czk} onChange={(e) => set("credit_balance_czk", Number(e.target.value))} /></div>
+        </div>
+
+        <div className="stack" style={{ gap: 10, paddingTop: 4, borderTop: "1px solid var(--line)" }}>
+          <strong style={{ fontSize: 13 }}>Komerční nastavení &amp; limity</strong>
+          <CommercialFields value={commercial} onChange={patchCommercial} />
         </div>
 
         {/* ---------------------------- rozpočet ---------------------------- */}
@@ -1376,6 +1418,13 @@ function ClientEditModal({ client, onClose, onSaved }: { client: ClientRow; onCl
   });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [commercial, setCommercial] = useState<CommercialForm>({
+    ...defaultCommercial,
+    enabled: false,
+    model: client.billing_model === "prepaid" ? "prepaid" : "subscription_overage",
+  });
+  const patchCommercial = (patch: Partial<CommercialForm>) =>
+    setCommercial((prev) => ({ ...prev, ...patch }));
 
   const set = (key: keyof typeof form, value: string | number) => setForm((prev) => ({ ...prev, [key]: value }));
 
@@ -1384,6 +1433,48 @@ function ClientEditModal({ client, onClose, onSaved }: { client: ClientRow; onCl
     setError(null);
     try {
       await api(`/admin/clients/${client.id}`, { method: "PATCH", body: JSON.stringify(form) });
+      if (commercial.enabled) {
+        const agreementsData = await api<{ agreements: { tariff_id: string; status: string }[] }>(
+          `/admin/pricing/agreements?client_id=${client.id}`,
+        );
+        const active = agreementsData.agreements.find((a) => a.status === "active");
+        const base = {
+          name: form.company_name,
+          monthlyFee: form.monthly_fee_czk,
+          includedMinutes: form.included_minutes,
+          overagePrice: form.overage_rate_czk,
+        };
+        if (active) {
+          await api(`/admin/pricing/tariffs/${active.tariff_id}`, {
+            method: "PATCH",
+            body: JSON.stringify({
+              commercialModel: tariffModelFor(commercial.model),
+              monthlyFee: base.monthlyFee,
+              overageEnabled: commercial.overageEnabled,
+              hardLimitEnabled: commercial.hardLimitEnabled,
+              spendingLimitCzk: commercial.spendingLimitCzk.trim() === "" ? null : Number(commercial.spendingLimitCzk),
+              lines: [{
+                dimension: "voice_minutes", unit: "minute",
+                includedQuantity: base.includedMinutes, overageUnitPrice: base.overagePrice,
+                currency: "CZK", overageEnabled: commercial.overageEnabled,
+                hardLimitQuantity: commercial.hardLimitQuantity.trim() === "" ? null : Number(commercial.hardLimitQuantity),
+              }],
+            }),
+          });
+          await api("/admin/pricing/agreements", {
+            method: "POST",
+            body: JSON.stringify({
+              clientId: client.id,
+              tariffId: active.tariff_id,
+              allowanceMode: commercial.allowanceMode,
+              minBalanceCzk: Number(commercial.minBalanceCzk || 0),
+              suspensionThresholdCzk: Number(commercial.suspensionThresholdCzk || 0),
+            }),
+          });
+        } else {
+          await createCommercialTariffAgreement(client.id, commercial, base);
+        }
+      }
       onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Uložení se nezdařilo.");
@@ -1425,6 +1516,11 @@ function ClientEditModal({ client, onClose, onSaved }: { client: ClientRow; onCl
           <div className="field"><label>Zahrnuté minuty</label><input className="input" type="number" min={0} value={form.included_minutes} onChange={(e) => set("included_minutes", Number(e.target.value))} /></div>
           <div className="field"><label>Nadlimitní sazba (Kč/min)</label><input className="input" type="number" min={0} step="0.1" value={form.overage_rate_czk} onChange={(e) => set("overage_rate_czk", Number(e.target.value))} /></div>
           <div className="field"><label>Kredit (Kč)</label><input className="input" type="number" min={0} value={form.credit_balance_czk} onChange={(e) => set("credit_balance_czk", Number(e.target.value))} /></div>
+        </div>
+        <div className="stack" style={{ gap: 10, paddingTop: 4, borderTop: "1px solid var(--line)" }}>
+          <strong style={{ fontSize: 13 }}>Komerční nastavení &amp; limity</strong>
+          <CommercialFields value={commercial} onChange={patchCommercial} />
+          <span className="hint">Zapnutím se uloží nová verze tarifu a nová dohoda podle polí výše (měsíční paušál, zahrnuté minuty, nadlimitní sazba).</span>
         </div>
         <div className="field"><label>Poznámky</label><textarea className="textarea" value={form.notes} onChange={(e) => set("notes", e.target.value)} /></div>
         <p className="notice" style={{ margin: 0 }}>Každá změna se zapíše do audit logu včetně původních hodnot.</p>

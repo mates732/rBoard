@@ -61,8 +61,17 @@ type CommercialResponse = {
     remainingQuantity: number;
     overageUnitPrice: number;
     currency: string;
+    hardLimitQuantity?: number | null;
+    overageEnabled?: boolean;
   }[];
   prepaidBalanceCzk: number;
+  creditBalanceCzk?: number;
+  thresholds: {
+    minBalanceCzk: number;
+    suspensionThresholdCzk: number;
+    lowBalanceThresholdCzk: number | null;
+  } | null;
+  enforcement: { state: string; percent: string; reason: string } | null;
 };
 
 const DIMENSION_LABELS: Record<string, string> = {
@@ -72,6 +81,65 @@ const DIMENSION_LABELS: Record<string, string> = {
   whatsapp: "WhatsApp zprávy",
   email: "E-maily",
 };
+
+const COMMERCIAL_STATE_LABELS: Record<string, string> = {
+  ACTIVE: "Aktivní",
+  WARNING: "Blíží se limitu",
+  LIMIT_REACHED: "Limit dosažen",
+  SUSPENSION_PENDING: "Pozastavování…",
+  SUSPENDED: "Pozastaveno – limit vyčerpán",
+  MANUAL_OVERRIDE: "Pozastaveno administrátorem",
+};
+
+type PortalLedgerEntry = {
+  id: string;
+  type: string;
+  amountCzk: number;
+  currency: string;
+  occurredAt: string;
+};
+
+const LEDGER_LABELS: Record<string, string> = {
+  credit_addition: "Dobití kreditu",
+  credit_deduction: "Spotřeba kreditu",
+  included_usage: "Využití v ceně tarifu",
+  overage_charge: "Nadlimitní spotřeba",
+  subscription_charge: "Měsíční poplatek",
+  refund: "Vrácení prostředků",
+  adjustment_credit: "Dobropis",
+  adjustment_debit: "Úprava na vrub",
+  waiver: "Odpuštění poplatku",
+  correction: "Korekce",
+  prepaid_recharge_auto: "Automatické dobití",
+  payment: "Platba",
+};
+
+function PortalLedgerHistory() {
+  const { data, loading } = useApi<{ entries: PortalLedgerEntry[] }>("/portal/commercial/ledger?limit=30");
+  if (loading) return null;
+  const entries = data?.entries ?? [];
+  if (entries.length === 0) return null;
+  return (
+    <Card title="Pohyby na účtu" subtitle="Poslední finanční pohyby podle vašeho tarifu">
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Datum</th><th>Typ</th><th className="num">Částka</th></tr>
+          </thead>
+          <tbody>
+            {entries.map((entry) => (
+              <tr key={entry.id}>
+                <td>{entry.occurredAt}</td>
+                <td>{LEDGER_LABELS[entry.type] ?? entry.type}</td>
+                <td className="num">{entry.amountCzk !== 0 ? czk2(entry.amountCzk) : "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
 
 function CommercialSection() {
   const { data, loading, error } = useApi<CommercialResponse>("/portal/commercial");
@@ -131,11 +199,21 @@ function CommercialSection() {
           </table>
         </div>
       )}
-      {data.prepaidBalanceCzk > 0 && (
-        <p className="cell-sub" style={{ marginTop: 8 }}>
-         Předplacený zůstatek: {czk2(data.prepaidBalanceCzk)}
-        </p>
-      )}
+      <div className="row wrap" style={{ gap: 8, marginTop: 10 }}>
+        {data.enforcement && (
+          <span className={`badge ${data.enforcement.state === "ACTIVE" ? "neutral" : data.enforcement.state === "WARNING" ? "warn" : "danger"}`}>
+            {COMMERCIAL_STATE_LABELS[data.enforcement.state] ?? data.enforcement.state}
+            {Number(data.enforcement.percent) > 0 ? ` · ${num(Number(data.enforcement.percent), 0)} %` : ""}
+          </span>
+        )}
+        <span className="badge neutral">Zůstatek kreditu: {czk2(data.creditBalanceCzk ?? data.prepaidBalanceCzk)}</span>
+        {data.thresholds && data.thresholds.suspensionThresholdCzk > 0 && (
+          <span className="badge neutral">Pozastavení při zůstatku ≤ {czk2(data.thresholds.suspensionThresholdCzk)}</span>
+        )}
+      </div>
+      <p className="cell-sub" style={{ marginTop: 8 }}>
+        Nadlimitní spotřeba se účtuje podle ceníku výše. Po vyčerpání předplaceného kreditu nebo tvrdého limitu se asistent automaticky pozastaví; po dobití kreditu požádejte administrátora o obnovení.
+      </p>
     </Card>
   );
 }
@@ -276,6 +354,7 @@ export function PortalBudget() {
       </Card>
 
       <CommercialSection />
+      <PortalLedgerHistory />
 
       {/* --------------------------- nad rozpočet ---------------------------- */}
       <div className="grid grid-main">

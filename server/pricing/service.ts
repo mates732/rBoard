@@ -429,10 +429,51 @@ export async function estimateAssistantVariableCost(
     nativeAmount: string; currency: string; czkCents: number;
   }[];
   errors: string[];
+  /** Kód výchozího předpokladu, když asistent nemá vlastní aktivní profil. */
+  assumption: string | null;
 }> {
   const resolved = await getAssistantProfile(q, assistantId);
   if (!resolved || resolved.profile.status !== "active") {
-    return { profileId: resolved?.profile.id ?? null, profileVersion: resolved?.profile.version ?? null, totalCzkCents: 0, lines: [], errors: [] };
+    const minuteQty = quantitiesByUnit.minute ?? "0";
+    if (dec(minuteQty) > 0n) {
+      const seeded = await one<ComponentRow>(
+        q,
+        `SELECT * FROM cost_components WHERE code = 'vapi-voice-default' AND status = 'active' LIMIT 1`,
+      ).catch(() => null);
+      const fx = await fxRowsForDate(q, onDate);
+      const fallback: CalcComponent = seeded
+        ? toCalcComponent(seeded)
+        : {
+            id: "vapi-voice-default",
+            code: "vapi-voice-default", name: "Výchozí odhad hlasu", currency: "USD",
+            pricingUnit: "minute", unitCost: "0.10", fixedCost: "0", fixedInterval: "none",
+            minCharge: "0", minMonthlyCommitment: "0",
+          };
+      const result = calculateProfile({
+        lines: [{ component: fallback, quantity: minuteQty }],
+        fx,
+      });
+      const line = result.lines.find((l) => l.included);
+      return {
+        profileId: null,
+        profileVersion: null,
+        totalCzkCents: result.variableCzkCents,
+        lines: line
+          ? [{
+              componentId: seeded?.id ?? "vapi-voice-default",
+              code: fallback.code,
+              unit: "minute",
+              quantity: line.quantity,
+              nativeAmount: decToString(dec(line.nativeVariable)),
+              currency: fallback.currency,
+              czkCents: line.variableCzkCents,
+            }]
+          : [],
+        errors: result.errors,
+        assumption: seeded ? "component:vapi-voice-default" : "default_0.10_usd_per_minute",
+      };
+    }
+    return { profileId: resolved?.profile.id ?? null, profileVersion: resolved?.profile.version ?? null, totalCzkCents: 0, lines: [], errors: [], assumption: null };
   }
   const fx = await fxRowsForDate(q, onDate);
   const calcLines = resolved.lines
@@ -462,6 +503,7 @@ export async function estimateAssistantVariableCost(
         };
       }),
     errors: result.errors,
+    assumption: null,
   };
 }
 
@@ -485,6 +527,9 @@ export type TariffInput = {
   validFrom?: string | null;
   validTo?: string | null;
   metadata?: Record<string, unknown>;
+  overageEnabled?: boolean;
+  hardLimitEnabled?: boolean;
+  spendingLimitCzk?: number | string | null;
 };
 
 export type TariffLineInput = {
@@ -493,6 +538,8 @@ export type TariffLineInput = {
   includedQuantity?: number | string;
   overageUnitPrice?: number | string;
   currency?: string | null;
+  overageEnabled?: boolean | null;
+  hardLimitQuantity?: number | string | null;
 };
 
 export function tariffSnapshot(
@@ -507,13 +554,15 @@ export async function getTariffWithLines(q: QueryFn, tariffId: string) {
     q,
     `SELECT id, code, name, description, commercial_model, currency, status,
             monthly_fee, setup_fee, included_assistants, extra_assistant_fee,
-            billing_frequency, min_duration_months, valid_from, valid_to, metadata, version
+            billing_frequency, min_duration_months, valid_from, valid_to, metadata, version,
+            overage_enabled, hard_limit_enabled, spending_limit_czk
        FROM tariffs WHERE id = $1`,
     [tariffId],
   );
   if (!tariff) return null;
   const lines = await q<Record<string, unknown>>(
-    `SELECT dimension, unit, included_quantity, overage_unit_price, currency
+    `SELECT dimension, unit, included_quantity, overage_unit_price, currency,
+            overage_enabled, hard_limit_quantity
        FROM tariff_lines WHERE tariff_id = $1 ORDER BY sort_order, dimension`,
     [tariffId],
   );
@@ -529,8 +578,8 @@ export async function createTariff(
     `INSERT INTO tariffs
        (code, name, description, commercial_model, currency, status, monthly_fee, setup_fee,
         included_assistants, extra_assistant_fee, billing_frequency, min_duration_months,
-        valid_from, valid_to, metadata, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+        valid_from, valid_to, metadata, created_by, overage_enabled, hard_limit_enabled, spending_limit_czk)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING id`,
     [
       input.code,
       input.name,
@@ -548,6 +597,11 @@ export async function createTariff(
       input.validTo ?? null,
       JSON.stringify(input.metadata ?? {}),
       userId,
+      input.overageEnabled ?? true,
+      input.hardLimitEnabled ?? false,
+      input.spendingLimitCzk === undefined || input.spendingLimitCzk === null
+        ? null
+        : String(input.spendingLimitCzk),
     ],
   );
   const tariffId = rows[0].id;
@@ -565,8 +619,8 @@ async function replaceTariffLines(q: QueryFn, tariffId: string, lines: TariffLin
   await q(`DELETE FROM tariff_lines WHERE tariff_id = $1`, [tariffId]);
   for (const [i, line] of lines.entries()) {
     await q(
-      `INSERT INTO tariff_lines (tariff_id, dimension, unit, included_quantity, overage_unit_price, currency, sort_order)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      `INSERT INTO tariff_lines (tariff_id, dimension, unit, included_quantity, overage_unit_price, currency, sort_order, overage_enabled, hard_limit_quantity)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [
         tariffId,
         line.dimension,
@@ -575,6 +629,10 @@ async function replaceTariffLines(q: QueryFn, tariffId: string, lines: TariffLin
         String(line.overageUnitPrice ?? 0),
         line.currency ?? null,
         i,
+        line.overageEnabled ?? null,
+        line.hardLimitQuantity === undefined || line.hardLimitQuantity === null
+          ? null
+          : String(line.hardLimitQuantity),
       ],
     );
   }
@@ -603,6 +661,8 @@ export async function updateTariff(
        extra_assistant_fee = COALESCE($10,extra_assistant_fee), billing_frequency = COALESCE($11,billing_frequency),
        min_duration_months = COALESCE($12,min_duration_months), valid_from = COALESCE($13,valid_from),
        valid_to = COALESCE($14,valid_to), metadata = COALESCE($15,metadata),
+       overage_enabled = COALESCE($18,overage_enabled), hard_limit_enabled = COALESCE($19,hard_limit_enabled),
+       spending_limit_czk = CASE WHEN $16 THEN $17 ELSE spending_limit_czk END,
        version = version + 1, updated_at = now()
      WHERE id = $1`,
     [
@@ -621,6 +681,12 @@ export async function updateTariff(
       patch.validFrom ?? null,
       patch.validTo ?? null,
       patch.metadata === undefined ? null : JSON.stringify(patch.metadata),
+      patch.spendingLimitCzk !== undefined,
+      patch.spendingLimitCzk === undefined || patch.spendingLimitCzk === null
+        ? null
+        : String(patch.spendingLimitCzk),
+      patch.overageEnabled ?? null,
+      patch.hardLimitEnabled ?? null,
     ],
   );
   if (patch.lines) await replaceTariffLines(q, tariffId, patch.lines);
@@ -636,10 +702,17 @@ export async function resolveActiveAgreement(q: QueryFn, clientId: string, onDat
     id: string; client_id: string; tariff_id: string; tariff_version: number;
     custom_monthly_fee: string | null; discount_percent: string;
     overrides: Record<string, unknown>; spending_limit_czk: string | null;
+    allowance_mode: string; min_balance_czk: string; suspension_threshold_czk: string;
+    auto_recharge_amount_czk: string | null; auto_recharge_threshold_czk: string | null;
+    low_balance_threshold_czk: string | null; notify_customer_on_limit: boolean;
+    warning_thresholds: number[];
   }>(
     q,
     `SELECT id, client_id, tariff_id, tariff_version, custom_monthly_fee,
-            discount_percent, overrides, spending_limit_czk
+            discount_percent, overrides, spending_limit_czk, allowance_mode,
+            min_balance_czk, suspension_threshold_czk, auto_recharge_amount_czk,
+            auto_recharge_threshold_czk, low_balance_threshold_czk,
+            notify_customer_on_limit, warning_thresholds
        FROM customer_agreements
       WHERE client_id = $1 AND status = 'active' AND effective_from <= $2::date
         AND (expires_at IS NULL OR expires_at >= $2::date)
@@ -658,6 +731,14 @@ export type AgreementInput = {
   spendingLimitCzk?: number | string | null;
   overrides?: Record<string, unknown>;
   notes?: string;
+  allowanceMode?: string;
+  minBalanceCzk?: number | string;
+  suspensionThresholdCzk?: number | string;
+  autoRechargeAmountCzk?: number | string | null;
+  autoRechargeThresholdCzk?: number | string | null;
+  lowBalanceThresholdCzk?: number | string | null;
+  notifyCustomerOnLimit?: boolean;
+  warningThresholds?: number[];
 };
 
 /**
@@ -692,10 +773,14 @@ export async function createAgreementTx(
   const rows = await q<Record<string, unknown>>(
     `INSERT INTO customer_agreements
        (client_id, tariff_id, tariff_version, status, effective_from, expires_at,
-        custom_monthly_fee, discount_percent, spending_limit_czk, overrides, notes, created_by)
-     VALUES ($1,$2,$3,'active',COALESCE($4::date, current_date),$5,$6,$7,$8,$9,$10,$11)
+        custom_monthly_fee, discount_percent, spending_limit_czk, overrides, notes, created_by,
+         allowance_mode, min_balance_czk, suspension_threshold_czk, auto_recharge_amount_czk,
+         auto_recharge_threshold_czk, low_balance_threshold_czk, notify_customer_on_limit, warning_thresholds)
+     VALUES ($1,$2,$3,'active',COALESCE($4::date, current_date),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
      RETURNING id, client_id, tariff_id, tariff_version, status, effective_from, expires_at,
-               custom_monthly_fee, discount_percent, spending_limit_czk, overrides, notes, version`,
+               custom_monthly_fee, discount_percent, spending_limit_czk, overrides, notes, version,
+               allowance_mode, min_balance_czk, suspension_threshold_czk, auto_recharge_amount_czk,
+               auto_recharge_threshold_czk, low_balance_threshold_czk, notify_customer_on_limit, warning_thresholds`,
     [
       input.clientId,
       input.tariffId,
@@ -712,6 +797,20 @@ export async function createAgreementTx(
       JSON.stringify(input.overrides ?? {}),
       input.notes ?? "",
       user.id,
+      input.allowanceMode ?? "shared",
+      String(input.minBalanceCzk ?? 0),
+      String(input.suspensionThresholdCzk ?? 0),
+      input.autoRechargeAmountCzk === undefined || input.autoRechargeAmountCzk === null
+        ? null
+        : String(input.autoRechargeAmountCzk),
+      input.autoRechargeThresholdCzk === undefined || input.autoRechargeThresholdCzk === null
+        ? null
+        : String(input.autoRechargeThresholdCzk),
+      input.lowBalanceThresholdCzk === undefined || input.lowBalanceThresholdCzk === null
+        ? null
+        : String(input.lowBalanceThresholdCzk),
+      input.notifyCustomerOnLimit ?? true,
+      JSON.stringify(input.warningThresholds ?? [80, 90, 100]),
     ],
   );
   return rows[0] ?? null;

@@ -461,6 +461,13 @@ function AssistantProfilesCard({ rows, assistantList, componentList, busy, run, 
   const [lines, setLines] = useState<{ componentId: string; quantityAssumption: string }[]>([{ componentId: "", quantityAssumption: "60" }]);
 
   useEffect(() => {
+    const def = componentList.find((c) => c.code === "vapi-voice-default");
+    if (def) {
+      setLines((ls) => (ls[0]?.componentId ? ls : [{ componentId: def.id, quantityAssumption: ls[0]?.quantityAssumption ?? "60" }, ...ls.slice(1)]));
+    }
+  }, [componentList]);
+
+  useEffect(() => {
     if (!assistantId) return;
     let cancelled = false;
     api<{ profile: AssistantProfileDetail["profile"]; lines: AssistantProfileDetail["lines"] }>(`/admin/pricing/assistant-profiles/${assistantId}`)

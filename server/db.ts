@@ -23,9 +23,18 @@ function conn(role: string, max: number) {
 export const authPool = new Pool(conn(env.db.authUser, env.db.poolAuth));
 /** Aplikační provoz – RLS je vynuceno nastavením app.is_admin / app.client_id. */
 const appPool = new Pool(conn(env.db.appUser, env.db.poolApp));
+/**
+ * Vlastní pool jen pro advisory zámky transakcí (`withCommercialLock`).
+ * Zámek drží spojení po celou dobu kritické sekce, která uvnitř dál
+ * dotazuje přes auth/app pooly – sdílení poolu by při souběhu zámek
+ * zasekl: čekající spojení by vyčerpala pool, ze kterého první držitel
+ * potřebuje další dotaz. Oddělený pool tomu zabraňuje.
+ */
+export const lockPool = new Pool(conn(env.db.authUser, 10));
 
 authPool.on("error", (error) => console.error("[db:auth] nečekaná chyba klienta:", error.message));
 appPool.on("error", (error) => console.error("[db:app] nečekaná chyba klienta:", error.message));
+lockPool.on("error", (error) => console.error("[db:lock] nečekaná chyba klienta:", error.message));
 
 export type TenantContext = {
   userId: string;
@@ -111,5 +120,5 @@ export async function withAuthTransaction<T>(fn: (q: QueryFn) => Promise<T>): Pr
  * timeoutem. Chyby se polykají – při ukončení už nemá smysl je řešit.
  */
 export async function closePools(): Promise<void> {
-  await Promise.allSettled([authPool.end(), appPool.end()]);
+  await Promise.allSettled([authPool.end(), appPool.end(), lockPool.end()]);
 }

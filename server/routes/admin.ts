@@ -6,6 +6,8 @@ import { authPool } from "../db";
 import { monthlySeries, monthRange, num, pct } from "../metrics";
 import { fromCents, toCents } from "../money";
 import { initializeRemoteState } from "../assistant-sync";
+import { randomUUID } from "node:crypto";
+import { writeLedger } from "../pricing/commercial";
 import {
   featureStateSql,
   featureStates,
@@ -1088,6 +1090,15 @@ adminRouter.post("/clients/:id/credit", async (req, res, next) => {
          VALUES ($1,$2,'credit',$3,current_date)`,
         [req.params.id, parsed.data.amount_czk, parsed.data.note ?? "Dobití kreditu administrátorem"],
       );
+      await writeLedger(q, {
+        clientId: req.params.id,
+        type: "credit_addition",
+        amountCzk: parsed.data.amount_czk,
+        idempotencyKey: `legacy-credit-${randomUUID()}`,
+        metadata: { note: parsed.data.note ?? "", via: "admin.clients.credit" },
+        createdBy: req.user!.id,
+        source: "admin",
+      });
       await writeAudit(q, req.user!, {
         action: "client.credit_topped_up",
         entityType: "client",
